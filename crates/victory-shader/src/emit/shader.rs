@@ -272,13 +272,34 @@ pub fn records_carry_ranges() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// For a test's thread alone: [`records`], [`records_carry_places`] and
-    /// [`records_carry_ranges`].
+    /// For a test's thread alone: [`records`], [`records_carry_places`],
+    /// [`records_carry_ranges`], [`records_copy`] and [`records_vsharp`].
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RECORDS_COPY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RECORDS_VSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+/// Number of reserved record slots at the end of the primary view heap:
+/// 64 SRV memory mirrors + 64 UAV memory mirrors + 1 range table + 1 places
+/// table + 1 self-referencing `HostHeap` `V#` (`RECORDS_SELF`).
+pub const RECORDS_RESERVED: u32 = 2 * RECORDS_CHUNKS + 3;
+
+/// Direct hardware `V#` slot layout appended above `2 * RECORD_TWINS` (`4M`)
+/// inside `HostHeap` when [`records_vsharp`] is enabled (total 6,553,600 slots
+/// = 200 MiB). `heap_copy` sits at the top right below `VSHARP_NULL` so
+/// positive out-of-bounds indices on `USER_RECORDS` hit the zeroed guard tail
+/// and clamp to `VSHARP_NULL` without ever bleeding into `uav_aside` or `aside`.
+pub const VSHARP_BASE: u32 = 2 * RECORD_TWINS;
+pub const VSHARP_UAV_SLOTS: u32 = 1 << 19;
+pub const VSHARP_ASIDE_SLOTS: u32 = 1 << 18;
+pub const VSHARP_HEAP_SLOTS: u32 = (3 << 19) - 1;
+pub const VSHARP_UAV_BASE: u32 = VSHARP_BASE;
+pub const VSHARP_ASIDE_BASE: u32 = VSHARP_UAV_BASE + VSHARP_UAV_SLOTS;
+pub const VSHARP_HEAP_BASE: u32 = VSHARP_ASIDE_BASE + VSHARP_ASIDE_SLOTS;
+pub const VSHARP_NULL: u32 = VSHARP_HEAP_BASE + VSHARP_HEAP_SLOTS;
+pub const VSHARP_TOTAL_SLOTS: u32 = VSHARP_NULL + 1;
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -318,6 +339,26 @@ pub fn records_copy() -> bool {
         return on;
     }
     RECORDS_COPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static RECORDS_VSHARP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that GPU-visible record slots live inside `HostHeap`
+/// (`VSHARP_BASE..VSHARP_TOTAL_SLOTS`) with direct hardware 16-byte raw buffer
+/// `V#` descriptors in `words[4..8]` and `HostHeap`'s own redzone `V#` bound at
+/// `records() + 2 * RECORDS_CHUNKS + 2`.
+pub fn set_records_vsharp(on: bool) {
+    RECORDS_VSHARP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether raw/CBV buffer records resolve directly through `HostHeap` hardware
+/// `V#` descriptors ([`set_records_vsharp`]).
+pub fn records_vsharp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RECORDS_VSHARP_HERE.get() {
+        return on;
+    }
+    RECORDS_VSHARP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`RootType::Other`] user words the host fills with the console address

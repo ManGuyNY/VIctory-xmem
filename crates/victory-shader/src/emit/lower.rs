@@ -761,6 +761,10 @@ struct Lower<'a> {
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     based: HashMap<V, (V, Option<V>)>,
+    /// Clamped `HostHeap` slot index for handles created via direct `V#`
+    /// (`records_vsharp()`), used only by `descriptor_data` (`GetDimensions`)
+    /// to read the exact un-truncated byte length at `(slot << 5) + 24`.
+    vsharp_slots: HashMap<V, V>,
     records_view: Option<V>,
     records_table: Option<V>,
     records_places: Option<V>,
@@ -2209,7 +2213,9 @@ pub fn host_settings() -> [u32; 5] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()) | u32::from(super::shader::records_copy()) << 1,
+        u32::from(host_bvh())
+            | u32::from(super::shader::records_copy()) << 1
+            | u32::from(super::shader::records_vsharp()) << 2,
     ]
 }
 
@@ -2876,6 +2882,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             based: HashMap::new(),
+            vsharp_slots: HashMap::new(),
             records_view: None,
             records_table: None,
             records_places: None,
@@ -11351,7 +11358,18 @@ impl<'a> Lower<'a> {
                 let n = match self.based.get(&h).copied() {
                     Some((_, Some(len))) => len,
                     Some((_, None)) => self.s.m.i32(u32::MAX),
-                    None => field(self, 0),
+                    None => {
+                        if let Some(&slot) = self.vsharp_slots.get(&h) {
+                            let rec = self.records_handle();
+                            let k5 = self.s.m.i32(5);
+                            let base = self.s.m.bin(c, Bin::Shl, slot, k5);
+                            let k24 = self.s.m.i32(24);
+                            let at = self.s.m.bin(c, Bin::Add, base, k24);
+                            self.raw_dword(rec, at)
+                        } else {
+                            field(self, 0)
+                        }
+                    }
                 };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
@@ -12549,7 +12567,7 @@ impl<'a> Lower<'a> {
                     }
                     if let Some(locator) = self.fixed_locator(*load, *first, sampler, target) {
                         let here = std::mem::replace(&mut self.cur, target);
-                        let h = self.view_handle(src, locator, sampler, false, props);
+                        let h = self.view_handle(src, locator, sampler, false, props, true);
                         self.cur = here;
                         let h = h?;
                         self.handles
@@ -12565,7 +12583,7 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.view_handle(src, index, sampler, per_lane, props)?;
+                let h = self.view_handle(src, index, sampler, per_lane, props, false)?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -12635,7 +12653,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                self.view_handle(src, phi, sampler, false, props)
+                self.view_handle(src, phi, sampler, false, props, false)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -12653,14 +12671,14 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                self.view_handle(src, index, sampler, false, props)
+                self.view_handle(src, index, sampler, false, props, false)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                self.view_handle(src, index, sampler, true, props)
+                self.view_handle(src, index, sampler, true, props, false)
             }
         }
     }
@@ -12721,9 +12739,10 @@ impl<'a> Lower<'a> {
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
+        fixed: bool,
     ) -> Result<V, Why> {
         if super::shader::records() != 0 && !sampler {
-            return self.record_handle(index, nonuniform, props);
+            return self.record_handle(index, nonuniform, props, fixed);
         }
         let (index, bounded) = self.raw_twin(src, index, sampler, props);
         Ok(self
@@ -12736,7 +12755,12 @@ impl<'a> Lower<'a> {
             return h;
         }
         let entry = self.s.entry;
-        let slot = self.s.m.i32(super::shader::records());
+        let idx = if super::shader::records_vsharp() {
+            super::shader::records() + 2 * super::shader::RECORDS_CHUNKS + 2
+        } else {
+            super::shader::records()
+        };
+        let slot = self.s.m.i32(idx);
         let h = self
             .s
             .heap_handle_at(entry, slot, false, false, (11, 0), true);
@@ -12837,7 +12861,7 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
     /// bytes, the copy's first locator), else in title memory.
     fn records_copied(&mut self, locator: V) -> V {
-        let [from, bytes, to, _] = match self.records_copy {
+        let [from, bytes, to, fallback] = match self.records_copy {
             Some(words) => words,
             None => {
                 // Once, in the entry block: the same row for every lane.
@@ -12854,7 +12878,12 @@ impl<'a> Lower<'a> {
         let within = self.s.m.bin(c, Bin::Sub, locator, from);
         let held = self.s.m.cmp(c, pred::IULT, within, bytes);
         let copied = self.s.m.bin(c, Bin::Add, within, to);
-        self.s.m.select(c, held, copied, locator)
+        let miss = if super::shader::records_vsharp() {
+            fallback
+        } else {
+            locator
+        };
+        self.s.m.select(c, held, copied, miss)
     }
 
     fn records_table_handle(&mut self) -> V {
@@ -13144,8 +13173,41 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
+    fn record_handle(
+        &mut self,
+        locator: V,
+        nonuniform: bool,
+        props: (u32, u32),
+        fixed: bool,
+    ) -> Result<V, Why> {
         match props.0 & 0xFF {
+            11 if super::shader::records_vsharp() => {
+                use super::shader::{VSHARP_BASE, VSHARP_NULL};
+                let access = props.0 & 0xF000;
+                let c = self.cur;
+                let k5 = self.s.m.i32(5);
+                let raw_slot = self.s.m.bin(c, Bin::LShr, locator, k5);
+                let null = self.s.m.i32(VSHARP_NULL);
+                let slot = if fixed {
+                    let i32t = self.s.t.i32;
+                    let clamped =
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+                    self.s.m.tag(clamped, Tag::Clamp);
+                    clamped
+                } else {
+                    let base = self.s.m.i32(VSHARP_BASE);
+                    let span = self.s.m.i32(VSHARP_NULL - VSHARP_BASE);
+                    let within = self.s.m.bin(c, Bin::Sub, raw_slot, base);
+                    let ok = self.s.m.cmp(c, pred::IULT, within, span);
+                    self.s.m.select(c, ok, raw_slot, null)
+                };
+                let h =
+                    self.s
+                        .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
+                self.vsharp_slots.insert(h, slot);
+                Ok(h)
+            }
             11 if super::shader::records_carry_ranges() => {
                 use super::shader::RECORDS_CHUNKS;
                 let [base, len, chunk] = self.record_carried(locator);
@@ -21568,6 +21630,58 @@ mod tests {
             "prevalidated records_copy DXIL ({}) must be smaller than raw ({})",
             pre.dxil.len(),
             raw.dxil.len()
+        );
+    }
+
+    /// With `records_vsharp()` enabled, raw/CBV/UAV buffer records index
+    /// `ResourceDescriptorHeap[locator >> 5]` directly without `record_carried`
+    /// SMEM indirection or software `self.based` bounds checks.
+    #[test]
+    fn records_vsharp_skips_record_carried_and_software_bounds() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_COPY_HERE, RECORDS_HERE,
+            RECORDS_RESERVED, RECORDS_VSHARP_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xE0701004, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen offset:4
+            0xBF810000, // s_endpgm
+        ];
+        let run = |vsharp: bool| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - RECORDS_RESERVED));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(true));
+            RECORDS_VSHARP_HERE.set(Some(vsharp));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_VSHARP_HERE.set(None);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let stage6 = run(false);
+        let stage7 = run(true);
+        assert_eq!(stage6.record_ranges, (0, 1), "stage6 uses record_carried");
+        assert_eq!(stage7.record_places, (0, 0), "prevalidated slot skips PLACES");
+        assert_eq!(
+            stage7.record_ranges,
+            (0, 0),
+            "vsharp buffer skips both record_range and record_carried"
+        );
+        assert!(
+            stage7.dxil.len() < stage6.dxil.len(),
+            "records_vsharp DXIL ({}) must be smaller than stage6 ({})",
+            stage7.dxil.len(),
+            stage6.dxil.len()
         );
     }
 

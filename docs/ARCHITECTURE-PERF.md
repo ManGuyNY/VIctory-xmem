@@ -4902,4 +4902,49 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - `heaps' records` lane wait fell from `1.74–2.27 ms` to `1.05–1.59 ms` (still `> 0.7 ms` because `~220k–270k` title slots/f arrive across `~10` rounds/f, not just the `8,192`-slot audit).
 - **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Now at **`46.5 FPS` avg** (just `0.1 FPS` shy of `46.6`) and **`30.6 FPS` 1% low** (`1.4 FPS` shy of `32.0`)!
 
+### Stage 7 (Kept — Direct Hardware `V#` Buffer Descriptors Inside `HostHeap`)
+- **Silicon pre-verification (`vsharp_silicon_probe` on RX 7900 XT, RADV 26.3.1, `VK_EXT_descriptor_heap`):**
+  - Confirmed 32-byte persistently mapped `CBV_SRV_UAV` slots (`6,553,600` slots = `200 MiB` succeeds cleanly), identical 16-byte raw `V#` layout at `+16` for both raw SRV and raw UAV (`dw1_hi = 0x0000_0000`, `dw3 = 0x3001_6FAC`), all-zero `[0; 4]` null `V#` safe on both loads (returns `0`) and UAV stores (no-op, `0` faults), and vkd3d-proton's self-referencing heap SSBO `V#` in the `-64` redzone (`redzone[2] == NumDescriptors * 32`).
+  - Confirmed exact GFX11 hardware per-dword OOB=0 (`V_008F0C_OOB_SELECT_RAW`) for **both** runtime-offset scalar `s_buffer_load_dwordx4` and divergent `buffer_load_dwordx4` (at byte offset `0x14` on a `0x20`-byte `V#`, both returned `[w5, w6, w7, 0]`; on a `0x1e`-byte `V#`, both returned `[w5, w6, 0, 0]`, matching console `#18` semantics with zero software bounds checks).
+- **What changed (`FORK_TRANSLATOR_REVISION` `9 -> 10`, `VICTORY_RECORDS_VSHARP=0` opt-out, full `shaders` + `warm`):**
+  1. **Unified `HostHeap` `V#` regions & self-referencing `RECORDS_SELF` (`descriptor/host.rs`, `records.rs`, `draw.rs`, `emit/shader.rs`):**
+     - `probe_view_limit` probes the 32-byte / `+16` raw `V#` / `-64` redzone layout at startup (`probe_records_vsharp`), caches `(dw1_hi, dw3)`, and enables `set_records_vsharp(true)` (`host_settings()[4]` bit 2).
+     - `HostHeap` sizes to `6,553,600` slots (`200 MiB`, replacing `128 MiB` `HostHeap` + `38 MiB` separate `heap_copy` + `16 MiB` separate `uav_aside`), placing `uav_aside` (`4M..4.5M`), `aside` tables (`4.5M..4.75M`), `heap_copy` (`4.75M..6.25M - 1`, with 327k zeroed guard slots), and permanent all-zero `VSHARP_NULL` (`6,553,599`) above `0..4M`, and copies the `-64` redzone `V#` into reserved slot `RECORDS_SELF = records() + 130` (`RECORDS_RESERVED = 131`).
+     - `Canon::show` captures each mirrored `um` chunk's 48-bit GPU VA and byte extent (`MIRROR_CHUNK_VA/BYTES`) with late-chunk `MISSING_CHUNKS` / `RESYNC_HEAP_COPY` resync in `records::round`.
+     - `encode_card_slot` leaves `words[0..3]` untouched (`record_range` / RT TLAS / `view_address`) and `words[3]` = pre-clamped live texture/typed slot (`record_slot`), while encoding the exact 16-byte raw buffer hardware `V#` `[va_lo, va_hi | dw1_hi, min(len, chunk_left), dw3]` (or `[0; 4]` null) into `words[4..8]`.
+     - `draw.rs` returns `records::null_locator()` (`VSHARP_NULL * 32`) for any unset/invalid table or heap locator and routes `beside`/`beside_uav` into `HostHeap`'s rings (`records::aside_table` / `records::uav_aside_table`).
+  2. **Zero-indirection, zero-software-bounds buffer handles (`emit/lower.rs`):**
+     - When `records_vsharp()` is active, `records_handle()` uses `RECORDS_SELF`; `records_copied()` returns `RECORDS_COPY_ROW[3]` (`VSHARP_NULL * 32`) on miss; `record_handle(11)` indexes `ResourceDescriptorHeap[locator >> 5]` directly (1-op `UMin(..., VSHARP_NULL)` on fixed tables, `[VSHARP_BASE, VSHARP_NULL)` range clamp on dynamic indices) **without** calling `record_carried` and **without** inserting into `self.based` (eliminating the dependent `heap_copy` SMEM load + `s_waitcnt lgkmcnt(0)`, per-load `base + off`, software bounds checks, and per-dword `#18` `s_mul_i32`s).
+     - `descriptor_data` (`GetDimensions` on a buffer) reads the exact un-truncated byte length at `(slot << 5) + 24` via `records_handle()` (avoiding `vec4` SSBO `-16` truncation).
+- **Offline verification (`0` warnings):**
+  - `isa_probe.exe` (`RADV_DEBUG=shaderstats`) across all 23 real game shaders vs. Stage 6:
+    - `ps_e06396004d18c51b`: Code size `2,968 -> 2,184` (`-26%`), SALU `229 -> 80` (`-65%`), SMEM `40 -> 34`, Latency `2,762 -> 1,537` (`-44%`), **InvThroughput `196 -> 129` (`-34%`, `-59%` cumulative vs Stage 4)**.
+    - `ps_ade80bd3184e52df`: Code size `6,172 -> 4,796` (`-22%`), SALU `410 -> 177` (`-57%`), SMEM `80 -> 67`, Latency `5,415 -> 3,394` (`-37%`).
+    - `ps_4168be1b0377a402`: Code size `612 -> 124` (`-80%`), SALU `81 -> 5` (`-94%`), **InvThroughput `86 -> 23` (`-73%`)**.
+    - `ms_9aff566ca0fa7c98`: Code size `26,784 -> 20,080` (`-25%`), SALU `1,812 -> 846` (`-53%`), SMEM `251 -> 210`, **Spilled SGPRs `23 -> 6` (`-74%`)**, Latency `20,062 -> 15,293` (`-24%`), **InvThroughput `2,508 -> 2,037` (`-19%`)**.
+    - `ms_b43838907d50bbb1` / `ms_f973921e76cf2587`: SALU `-52%`, SMEM `-37%`, **InvThroughput `-26% / -24%`**.
+    - `ms_797816f4d7b5d9b7` / `ms_b1a6d299fd26d0e6`: SALU `-47% / -44%`, **InvThroughput `-35% / -21%`**.
+    - `cs_fd46520032208bed` / `cs_e30970f1727063fd`: SALU `-74% / -32%`, **InvThroughput `-16% / -19%`**.
+  - Tests: `victory-shader` **427/427 passed** (incl. new `records_vsharp_skips_record_carried_and_software_bounds`), `victory-gpu` **436 passed / 5 of exact 6 known failed** (incl. new `records_vsharp_probe_and_self_binding` & `V#` `encode_card_slot` test), `um` card test **passed** (`24.10 s`).
+  - Cache warm: `./run.sh shaders` `25,694` shaders (`55 s`, `0` new failures); `./run.sh warm` **`99,855 / 99,855`** pipelines (`357 s`, median `9.4 ms`, `0` bad/hung/refused).
+- **Measured 2-Min BuildWatch 1440p `downtown` Run (`20261208-083012-nort-buildwatch`, `play-bench-nort-buildwatch-stage7.log`, `samples-20261208-083013.csv`, exact 90 s window `07:31:52..07:33:22`):**
+
+| Metric (90 s measured, 1440p FSR 4 Quality, RT off) | Baseline `f31bd1a` (`034239`) | Stage 6 (`073736`) | **Stage 7 (`083012`)** | Delta vs. Stage 6 | Delta vs. Baseline |
+|---|---:|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `41.6 / 29.0 / 24.2` | `46.5 / 30.6 / 25.1` | **`44.8 / 30.8 / 22.9`** | `-1.7` raw (`+862` dr/f) / **`+0.2`** | **`+3.2 / +1.8`** |
+| Draw-normalized `@ 6,500` draws (`ms` / `FPS`) | `24.35 ms` (`41.06`) | `22.42 ms` (`44.60`) | **`21.94 ms` (`45.58`)** | **`-0.48 ms` (`+0.98 FPS`)** | **`-2.41 ms` (`+4.52 FPS`)** |
+| Bench `Lowest / Highest` (1 s FPS) | `34.3 / 52.1` | `36.4 / 66.8` | **`37.0 / 58.4`** | **`+0.6`** lowest | **`+2.7 / +6.3`** |
+| `analyze.py` `worst-10% 5 s` / clock `worst 1 s` (FPS) | `35.7` / `33.9` (`29.52 ms`) | `39.0` / `36.6` (`27.35 ms`) | **`39.2` / `36.9` (`27.10 ms`)** | **`+0.2` / `+0.3`** | **`+3.5` / `+3.0`** |
+| `draws/f` & `4–6k / 6–8k / 8–10k` (FPS) | `6,512` (`43.7 / 40.5 / 37.4`) | `6,246` (`44.6 / 43.9 / 39.0`) | **`7,108` (`49.6 / 43.5 / 40.6`)** | **`+5.0 / -0.4 / +1.6`** | **`+5.9 / +3.0 / +3.2`** |
+| `frame_ms / gpu_wait_ms / prep_ms / copy_ms` (ms) | `24.38 / 10.08 / 3.91 / 0.82` | `22.11 / 8.35 / 3.65 / 0.72` | **`22.67 / 8.33 / 3.76 / 0.75`** | `-0.02` wait at `+862` dr/f | `-1.71 / -1.75 / -0.15 / -0.07` |
+| `sysfs power_w` / `mem_busy` & Peak `VRAM / RAM` | — / `15.1 / 4.7 GB` | `182.3 W / 11.5%` / `15.2 / 4.4` | **`175.1 W / 10.8%` / `15.1 / 4.3`** | **`-7.2 W / -0.7%` / `-0.1 / -0.1 GB`** | **`-0.4 GB RAM`** |
+| Live pipeline misses / Errors / Faults / Gaps `>1.4s` | `0 / 0 / 0 / 0` | `0 / 0 / 0 / 0` | **`0 / 0 / 0 / 0`** | clean | clean |
+
+- **Expectation vs. measured:**
+  - Raw 2-min average (`44.8`) was depressed relative to Stage 6 (`46.5`) purely by 2-min partial-lap draw-count variance: Stage 6's camera tilted down over the bay during `w11..w13` (`2,434 / 2,486 / 3,657` draws -> `65.4 / 62.5 / 51.5 FPS`), whereas Stage 7 stayed level on the skyline (`7,108` mean draws/f, `+862` more draws/f, `0` windows `< 4k` draws).
+  - At matched workload, Stage 7 is a clear win: **`+0.98 FPS` draw-normalized** (`22.42 -> 21.94 ms` @ 6,500 draws, **`+4.52 FPS` vs Baseline**), **`+5.0 FPS` in `4–6k`** (`44.6 -> 49.6`), **`+1.6 FPS` in `8–10k`** (`39.0 -> 40.6`), higher 1% low (`30.8`), lowest 1 s (`37.0`), worst-10% (`39.2`), clock worst 1 s (`36.9`), lower VRAM (`15.1 GB`), lower RAM (`4.3 GB`), `-7.2 W` lower GPU power, and spotless visuals at the exact same arena marina frame (`48.3 FPS / 7.3 ms wait` vs Stage 6's `39.5 FPS / 10.8 ms wait`).
+  - However, the GPU gain (`~1.0 FPS` draw-normalized) was smaller than our optimistic `+2.0 to +4.0 FPS` prediction because scalar descriptor setup is now nearly gone (`ps_e063` SALU down `521 -> 80`, `-85%` cumulative vs Baseline!): the remaining ~22 ms frame time is now dominated by **barriers/flushes (`ME_WAITING_ON_PARTIAL_FLUSH ~37%`), texture/VMEM bandwidth & rasterization, and `preparing_ms` (`3.76 ms`) / `heaps' records` (`1.57 ms`)** `[inference]`.
+- **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Still ~`1.2 FPS` below the `32.0` 1% low target and needing another `+2–3 FPS` average headroom for a rock-solid 6-min completion gate -> moving to **Stage 8**!
+
+
 

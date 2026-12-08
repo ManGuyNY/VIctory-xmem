@@ -2305,6 +2305,136 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// the world: a compute program read view slot 16,777,088 (0xffff80) of a
 /// heap of 1,507,328, past its end. Unclamped, that index is undefined on
 /// any host.
+/// Hardware raw buffer `V#` descriptor template `(dw1_hi, dw3)` probed once
+/// from RADV's `VK_EXT_descriptor_heap` layout when [`probe_view_limit`] runs.
+static VSHARP_TEMPLATE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Probed `(dw1_hi, dw3)` fields for writing 16-byte raw buffer `V#`
+/// descriptors directly into `HostHeap[slot] + 16` (`records_vsharp()`).
+pub(crate) fn vsharp_template() -> Option<(u32, u32)> {
+    VSHARP_TEMPLATE.get().copied()
+}
+
+fn vsharp_wanted() -> bool {
+    crate::records::copy_wanted()
+        && victory_shader::emit::records_carry_ranges()
+        && std::env::var_os("VICTORY_RECORDS_VSHARP").is_none_or(|v| v != "0")
+}
+
+/// Verifies at startup that shader-visible `CBV_SRV_UAV` heaps use 32-byte
+/// persistently mapped slots with a 16-byte raw buffer `V#` at `+16`
+/// (identical for raw SRV and raw UAV), an all-zero null `V#`, and a
+/// self-referencing heap SSBO `V#` in the `-64` redzone (vkd3d-proton
+/// `VK_EXT_descriptor_heap` on RADV). Returns `Some((dw1_hi, dw3))` only when
+/// every check passes cleanly.
+fn probe_records_vsharp(host: &crate::host::Host) -> Option<(u32, u32)> {
+    const PROBE_SLOTS: u32 = 8;
+    // SAFETY: plain D3D12 queries and temporary resources dropped on return.
+    unsafe {
+        let step = host
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if step != 32 {
+            return None;
+        }
+        let heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: PROBE_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .ok()?;
+        let cpu0 = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        if cpu0 < 64 {
+            return None;
+        }
+        let mut redzone_bytes = [0u8; 16];
+        if !crate::host::read_into((cpu0 - 64) as *const u8, &mut redzone_bytes) {
+            return None;
+        }
+        let words4 = |b: [u8; 16]| -> [u32; 4] {
+            [
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            ]
+        };
+        let redzone = words4(redzone_bytes);
+        if redzone[2] != PROBE_SLOTS * step {
+            return None;
+        }
+        let (srv_buf, _) = host.upload_buffer(512)?;
+        let uav_buf = host.uav_buffer(512)?;
+        let srv_va = srv_buf.GetGPUVirtualAddress() & 0xFFFF_FFFF_FFFF;
+        let uav_va = uav_buf.GetGPUVirtualAddress() & 0xFFFF_FFFF_FFFF;
+        let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu0 + (i * step) as usize,
+        };
+        let raw_srv = |first: u64, elems: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: elems,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let raw_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: 8,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        host.device
+            .CreateShaderResourceView(&srv_buf, Some(&raw_srv(0, 8)), at(1));
+        host.device
+            .CreateShaderResourceView(&srv_buf, Some(&raw_srv(64, 8)), at(2));
+        host.device
+            .CreateUnorderedAccessView(&uav_buf, None, Some(&raw_uav), at(3));
+        host.device
+            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&raw_srv(0, 0)), at(4));
+
+        let read_hi = |slot: u32| -> Option<[u32; 4]> {
+            let mut b = [0u8; 16];
+            crate::host::read_into((at(slot).ptr + 16) as *const u8, &mut b).then(|| words4(b))
+        };
+        let (w1, w2, w3, w4) = (read_hi(1)?, read_hi(2)?, read_hi(3)?, read_hi(4)?);
+        let va_of = |w: [u32; 4]| u64::from(w[0]) | (u64::from(w[1] & 0xFFFF) << 32);
+        let dw1_hi = w1[1] & !0xFFFF;
+        let dw3 = w1[3];
+        if va_of(w1) != srv_va
+            || va_of(w2) != srv_va + 256
+            || va_of(w3) != uav_va
+            || w1[2] != 32
+            || w2[2] != 32
+            || w3[2] != 32
+            || (w2[1] & !0xFFFF) != dw1_hi
+            || (w3[1] & !0xFFFF) != dw1_hi
+            || dw3 == 0
+            || w2[3] != dw3
+            || w3[3] != dw3
+            || redzone[3] != dw3
+            || w4 != [0, 0, 0, 0]
+        {
+            return None;
+        }
+        Some((dw1_hi, dw3))
+    }
+}
+
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -2345,6 +2475,26 @@ pub(crate) fn probe_view_limit() {
         victory_shader::emit::set_records_copy(crate::records::copy_wanted());
         if fits(2 * victory_shader::emit::RECORD_TWINS) {
             victory_shader::emit::set_record_twins(victory_shader::emit::RECORD_TWINS);
+            if views == VIEWS
+                && vsharp_wanted()
+                && fits(victory_shader::emit::VSHARP_TOTAL_SLOTS)
+            {
+                if let Some((dw1_hi, dw3)) = probe_records_vsharp(host) {
+                    let _ = VSHARP_TEMPLATE.set((dw1_hi, dw3));
+                    victory_shader::emit::set_records_vsharp(true);
+                    tracing::info!(
+                        slots = victory_shader::emit::VSHARP_TOTAL_SLOTS,
+                        mb = (victory_shader::emit::VSHARP_TOTAL_SLOTS as u64 * 32) >> 20,
+                        dw1_hi = format_args!("{dw1_hi:#010x}"),
+                        dw3 = format_args!("{dw3:#010x}"),
+                        "records: direct hardware V# buffer descriptors inside HostHeap"
+                    );
+                } else {
+                    tracing::info!(
+                        "records: direct hardware V# probe declined; using carried-range fallback"
+                    );
+                }
+            }
         } else {
             tracing::warn!("records: no room for integer twins of typed buffer views; shaders that move their 16-bit channels as integers read them converted");
         }
@@ -2431,7 +2581,14 @@ impl HostHeap {
                 }
             }
         } else {
-            let size = if raw == 0 { null + 1 } else { 2 * raw };
+            let vsharp = raw != 0 && victory_shader::emit::records_vsharp();
+            let size = if vsharp {
+                victory_shader::emit::VSHARP_TOTAL_SLOTS
+            } else if raw == 0 {
+                null + 1
+            } else {
+                2 * raw
+            };
             let fitted = if count + extra <= null {
                 count
             } else {
@@ -2553,6 +2710,32 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
+        if !sampler && size == victory_shader::emit::VSHARP_TOTAL_SLOTS {
+            let self_slot =
+                victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
+            let mut redzone = [0u8; 16];
+            let ok = h.cpu >= 64
+                && crate::host::read_into((h.cpu - 64) as *const u8, &mut redzone)
+                && u32::from_le_bytes([redzone[8], redzone[9], redzone[10], redzone[11]])
+                    == size * h.step;
+            if ok {
+                // SAFETY: `self_slot` is reserved in `HostHeap` and `h.step == 32`;
+                // copying vkd3d-proton's 16-byte redzone SSBO `V#` at `+16` binds
+                // `RECORDS_SELF` to `HostHeap`'s own backing memory.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        redzone.as_ptr(),
+                        (h.cpu(self_slot).ptr + 16) as *mut u8,
+                        16,
+                    );
+                }
+            } else {
+                tracing::error!(
+                    size,
+                    "records: HostHeap redzone descriptor mismatch; self-referencing records handle not bound"
+                );
+            }
+        }
         tracing::debug!(
             ms = started.elapsed().as_millis(),
             "host descriptor heap made null"
@@ -2565,6 +2748,11 @@ impl HostHeap {
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
+        let vsharp_start = if !self.sampler && self.raw != 0 && victory_shader::emit::records_vsharp() {
+            victory_shader::emit::VSHARP_BASE.min(total)
+        } else {
+            total
+        };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
@@ -2580,9 +2768,9 @@ impl HostHeap {
             };
             // (The twins are null buffer views.)
             let ends = if self.raw == 0 {
-                [total, total]
+                [vsharp_start, vsharp_start]
             } else {
-                [self.raw.min(total), total]
+                [self.raw.min(vsharp_start), vsharp_start]
             };
             let mut done = 0;
             for (twin, end) in ends.into_iter().enumerate() {
@@ -2609,6 +2797,10 @@ impl HostHeap {
                         .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
                 }
+            }
+            if vsharp_start < total {
+                let bytes = (total - vsharp_start) as usize * self.step as usize;
+                std::ptr::write_bytes(self.cpu(vsharp_start).ptr as *mut u8, 0, bytes);
             }
         }
         Ok(())
@@ -4348,6 +4540,26 @@ impl HostHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
+    }
+
+    /// Direct persistently mapped CPU pointer to 32-byte slot `index` inside
+    /// `HostHeap` (used when `records_vsharp()` maps `heap_copy`, `uav_aside`,
+    /// and `aside` directly into `HostHeap`).
+    pub(crate) fn slot_cpu_ptr(&self, index: u32) -> usize {
+        self.cpu + index as usize * self.step as usize
+    }
+
+    /// Reads the 16-byte raw buffer `V#` at `slot * 32 + 16` from `HostHeap`.
+    pub(crate) fn read_raw_vsharp(&self, index: u32) -> Option<[u32; 4]> {
+        let mut b = [0u8; 16];
+        crate::host::read_into((self.cpu(index).ptr + 16) as *const u8, &mut b).then(|| {
+            [
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+                u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+            ]
+        })
     }
 
     /// Whether a draw read title slot `index` through a table within the
@@ -7487,6 +7699,35 @@ mod tests {
             assert_eq!(moved[12..], before[12..]);
         } else {
             assert_eq!(words(), before);
+        }
+    }
+
+    /// On RADV with `VK_EXT_descriptor_heap`, `probe_records_vsharp` verifies
+    /// the 32-byte slot / `+16` raw buffer `V#` / `-64` redzone layout and
+    /// `HostHeap::new` binds `RECORDS_SELF` to the heap's own redzone `V#`.
+    #[test]
+    fn records_vsharp_probe_and_self_binding() {
+        let Some(_host) = host() else {
+            return; // no host GPU here
+        };
+        probe_view_limit();
+        if let Some((dw1_hi, dw3)) = vsharp_template() {
+            assert_ne!(dw3, 0);
+            assert_eq!(dw1_hi & 0xFFFF, 0);
+            assert!(victory_shader::emit::records_vsharp());
+            let heap = HostHeap::new(false, 4).expect("vsharp HostHeap");
+            let self_slot =
+                victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
+            let self_vsharp = heap.read_raw_vsharp(self_slot).expect("RECORDS_SELF V#");
+            assert_eq!(
+                self_vsharp[2],
+                victory_shader::emit::VSHARP_TOTAL_SLOTS * 32
+            );
+            assert_eq!(self_vsharp[3], dw3);
+            let null_vsharp = heap
+                .read_raw_vsharp(victory_shader::emit::VSHARP_NULL)
+                .expect("VSHARP_NULL");
+            assert_eq!(null_vsharp, [0, 0, 0, 0]);
         }
     }
 

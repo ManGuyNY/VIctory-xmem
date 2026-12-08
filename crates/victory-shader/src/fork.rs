@@ -59,4 +59,12 @@
 //! offset folding, and pre-validated card slots in `heap_copy`/`aside`/`uav_aside`
 //! (`record_slot` = 1× `s_buffer_load_dword` / 0 SALU; `record_carried` = 1×
 //! `s_buffer_load_dwordx4` / 0 SALU for SRVs and CBVs, 1 SALU for UAVs).
-pub const FORK_TRANSLATOR_REVISION: u32 = 9;
+//! 10: Stage 7 direct hardware `V#` buffer descriptors inside `HostHeap`:
+//! `records_vsharp` places `heap_copy`, `uav_aside`, and `aside` table slots
+//! directly inside `HostHeap` (`4M..6.25M`) with hardware 16-byte `V#`
+//! descriptors in `words[4..8]` and binds `RECORDS_SELF` (`records() + 130`)
+//! to `HostHeap`'s own redzone `V#`. Buffer handles (`record_handle(11)`) index
+//! `ResourceDescriptorHeap[locator >> 5]` directly with zero `record_carried`
+//! SMEM indirection, zero `base + off` addition, and zero software bounds
+//! checks (GFX11 hardware `V#` enforces exact per-dword OOB=0).
+pub const FORK_TRANSLATOR_REVISION: u32 = 10;

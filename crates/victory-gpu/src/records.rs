@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{
-    AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -11,7 +11,7 @@ use crate::descriptor::host::HostHeap;
 use crate::descriptor::{Heap, VIEW_TAG, View};
 
 pub(crate) const SLOTS: u32 = 1 << 20;
-pub(crate) const RESERVED: u32 = 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
+pub(crate) const RESERVED: u32 = victory_shader::emit::RECORDS_RESERVED;
 pub(crate) const BUFFER: u32 = 1 << 31;
 pub(crate) const UNCOVERED: u32 = 1 << 30;
 pub(crate) const SLOT: u32 = victory_shader::emit::RECORD_SLOTS;
@@ -160,6 +160,50 @@ pub(crate) fn canon() -> &'static Canon {
         );
     }
     c
+}
+
+/// Per-chunk `(gpu_va_48, chunk_bytes)` of every mirrored `um` chunk, populated
+/// by [`Canon::show`] and consumed lock-free by [`encode_card_slot`] when
+/// `records_vsharp()` writes direct hardware raw buffer `V#` descriptors.
+static MIRROR_CHUNK_VA: [AtomicU64; victory_shader::emit::RECORDS_CHUNKS as usize] =
+    [const { AtomicU64::new(0) }; victory_shader::emit::RECORDS_CHUNKS as usize];
+static MIRROR_CHUNK_BYTES: [AtomicU64; victory_shader::emit::RECORDS_CHUNKS as usize] =
+    [const { AtomicU64::new(0) }; victory_shader::emit::RECORDS_CHUNKS as usize];
+/// Bitmask of chunks referenced by an encoded card slot before [`Canon::show`]
+/// mirrored them; when any bit arrives, [`RESYNC_HEAP_COPY`] triggers one
+/// full re-encode pass in [`round`].
+static MISSING_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static RESYNC_HEAP_COPY: AtomicBool = AtomicBool::new(false);
+
+fn mirror_chunks_snapshot() -> [(u64, u64); victory_shader::emit::RECORDS_CHUNKS as usize] {
+    let mut out = [(0u64, 0u64); victory_shader::emit::RECORDS_CHUNKS as usize];
+    for i in 0..out.len() {
+        let va = MIRROR_CHUNK_VA[i].load(Acquire);
+        if va != 0 {
+            out[i] = (va, MIRROR_CHUNK_BYTES[i].load(Relaxed));
+        }
+    }
+    out
+}
+
+fn vsharp_encode_ctx() -> Option<([(u64, u64); victory_shader::emit::RECORDS_CHUNKS as usize], u32, u32)> {
+    if !victory_shader::emit::records_vsharp() {
+        return None;
+    }
+    let (dw1_hi, dw3) = crate::descriptor::host::vsharp_template()?;
+    Some((mirror_chunks_snapshot(), dw1_hi, dw3))
+}
+
+/// Safe null descriptor-table locator: `VSHARP_NULL * 32` when `records_vsharp()`
+/// is active (pointing at the permanent all-zero null `V#` / null texture slot
+/// at the top of `HostHeap`), or `0` otherwise.
+#[inline]
+pub(crate) fn null_locator() -> u32 {
+    if victory_shader::emit::records_vsharp() {
+        victory_shader::emit::VSHARP_NULL * 32
+    } else {
+        0
+    }
 }
 
 static READY: AtomicUsize = AtomicUsize::new(0);
@@ -491,17 +535,36 @@ impl Canon {
 
     fn show(&self, chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
         let first = victory_shader::emit::records();
-        let chunk = chunk as u32;
-        if first == 0 || chunk >= victory_shader::emit::RECORDS_CHUNKS {
+        let chunk_u32 = chunk as u32;
+        if first == 0 || chunk_u32 >= victory_shader::emit::RECORDS_CHUNKS {
             return;
         }
-        self.host.raw_at(first + chunk, buffer, 0, bytes);
+        self.host.raw_at(first + chunk_u32, buffer, 0, bytes);
         self.host.raw_uav_at(
-            first + victory_shader::emit::RECORDS_CHUNKS + chunk,
+            first + victory_shader::emit::RECORDS_CHUNKS + chunk_u32,
             buffer,
             0,
             bytes,
         );
+        // Record the 48-bit GPU VA and byte extent for direct `V#` encoding.
+        // Prefer the exact `V#` RADV just wrote, falling back to GetGPUVirtualAddress.
+        let va = self
+            .host
+            .read_raw_vsharp(first + chunk_u32)
+            .map(|w| u64::from(w[0]) | (u64::from(w[1] & 0xFFFF) << 32))
+            .filter(|&va| va != 0)
+            .unwrap_or_else(|| {
+                // SAFETY: a live D3D12 buffer resource.
+                unsafe { buffer.GetGPUVirtualAddress() & 0xFFFF_FFFF_FFFF }
+            });
+        if va != 0 && chunk < MIRROR_CHUNK_VA.len() {
+            MIRROR_CHUNK_BYTES[chunk].store(bytes, Relaxed);
+            MIRROR_CHUNK_VA[chunk].store(va, Release);
+            let bit = 1u64 << chunk;
+            if MISSING_CHUNKS.fetch_and(!bit, AcqRel) & bit != 0 {
+                RESYNC_HEAP_COPY.store(true, Release);
+            }
+        }
     }
 
     pub(crate) fn heap(&self) -> &'static Heap {
@@ -974,7 +1037,10 @@ pub(crate) fn round(required: bool) {
             .then(|| heap_copy(c, start, count, cells))
             .flatten();
         let mut runs = taken.unwrap_or_default();
-        if required && count != 0 {
+        if copy.is_some() && count != 0 && RESYNC_HEAP_COPY.swap(false, AcqRel) {
+            runs.clear();
+            runs.push((0, count));
+        } else if required && count != 0 {
             let first = heap.audited.load(Relaxed) % count;
             let len = AUDIT.min(count - first);
             heap.audited.store((first + len) % count, Relaxed);
@@ -985,6 +1051,8 @@ pub(crate) fn round(required: bool) {
         let records_base = victory_shader::emit::records();
         let slot_limit = victory_shader::emit::view_heap_limit();
         let carry_ranges = victory_shader::emit::records_carry_ranges();
+        let vsharp = vsharp_encode_ctx();
+        let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
         let (split, jobs) = partition_runs(&runs, count, 512, 1024);
         const CHUNK: usize = 64;
         crate::jobs::each_view(true, jobs.len(), &|n| {
@@ -1033,6 +1101,7 @@ pub(crate) fn round(required: bool) {
                                 records_base,
                                 slot_limit,
                                 carry_ranges,
+                                vsharp_ref,
                             );
                         }
                         // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
@@ -1140,10 +1209,15 @@ fn partition_runs(
 /// - `words[3]` holds the pre-validated, pre-clamped live canonical view slot
 ///   (`0` if invalid or not a texture/typed-buffer view), allowing shaders to
 ///   resolve `record_slot` in ONE `s_buffer_load_dword` with zero SALU.
-/// - `words[4..7]` (when `carry_ranges` is true) hold the pre-validated
-///   `[base, len, records_base + chunk]` (`[0, 0, records_base]` if not a valid
-///   carried buffer range), allowing shaders to resolve `record_carried` in ONE
-///   `s_buffer_load_dwordx4` with zero validation SALU.
+/// - When `vsharp` is `Some((chunks, dw1_hi, dw3))` (`records_vsharp()`),
+///   `words[4..8]` hold the actual 16-byte GFX11 raw buffer hardware `V#`
+///   `[va_lo, va_hi | dw1_hi, len, dw3]` (or `[0, 0, 0, 0]` null `V#` when
+///   invalid / `len == 0` / chunk not mirrored yet), letting shaders index
+///   `HostHeap[locator >> 5]` directly with zero `record_carried` indirection
+///   and zero software bounds checks.
+/// - Otherwise, `words[4..7]` (when `carry_ranges` is true) hold the
+///   pre-validated `[base, len, records_base + chunk]` (`[0, 0, records_base]`
+///   if invalid).
 #[inline]
 pub(crate) fn encode_card_slot(
     words: &mut [u32; 8],
@@ -1151,6 +1225,7 @@ pub(crate) fn encode_card_slot(
     records_base: u32,
     slot_limit: u32,
     carry_ranges: bool,
+    vsharp: Option<(&[(u64, u64); victory_shader::emit::RECORDS_CHUNKS as usize], u32, u32)>,
 ) {
     use victory_shader::emit::{RECORD_RANGE_MARK, RECORDS_CHUNKS};
     let head_ok = words[0] == VIEW_TAG;
@@ -1167,7 +1242,35 @@ pub(crate) fn encode_card_slot(
         let range_ok = head_ok
             && ((words[6] ^ words[1]) & check_mask) == 0
             && (words[7] ^ words[2]) == RECORD_RANGE_MARK;
-        if range_ok {
+        if let Some((chunks, dw1_hi, dw3)) = vsharp {
+            if range_ok {
+                let base = words[4];
+                let len = words[5];
+                let chunk = (words[6] & (RECORDS_CHUNKS - 1)) as usize;
+                let (chunk_va, chunk_bytes) = chunks[chunk];
+                if len != 0 && chunk_va != 0 && u64::from(base) < chunk_bytes {
+                    let va = chunk_va + u64::from(base);
+                    let max_len = (chunk_bytes - u64::from(base)).min(u64::from(u32::MAX)) as u32;
+                    words[4] = va as u32;
+                    words[5] = ((va >> 32) as u32 & 0xFFFF) | dw1_hi;
+                    words[6] = len.min(max_len);
+                    words[7] = dw3;
+                } else {
+                    if len != 0 && chunk_va == 0 {
+                        MISSING_CHUNKS.fetch_or(1u64 << chunk, Release);
+                    }
+                    words[4] = 0;
+                    words[5] = 0;
+                    words[6] = 0;
+                    words[7] = 0;
+                }
+            } else {
+                words[4] = 0;
+                words[5] = 0;
+                words[6] = 0;
+                words[7] = 0;
+            }
+        } else if range_ok {
             words[6] = records_base + (words[6] & (RECORDS_CHUNKS - 1));
         } else {
             words[4] = 0;
@@ -1182,12 +1285,15 @@ pub(crate) fn encode_card_slot(
 #[inline]
 pub(crate) fn encode_slot(words: &mut [u32; 8], resolved: u32) {
     if copy_wanted() {
+        let vsharp = vsharp_encode_ctx();
+        let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
         encode_card_slot(
             words,
             resolved,
             victory_shader::emit::records(),
             victory_shader::emit::view_heap_limit(),
             victory_shader::emit::records_carry_ranges(),
+            vsharp_ref,
         );
     }
 }
@@ -1205,6 +1311,8 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
     let records_base = victory_shader::emit::records();
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
+    let vsharp = vsharp_encode_ctx();
+    let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
     let total = bytes / 32;
     let mut buf = [[0u32; 8]; CHUNK];
     let mut pos = 0usize;
@@ -1222,7 +1330,14 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
                 0
             };
             if prevalidate {
-                encode_card_slot(slot_words, resolved, records_base, slot_limit, carry_ranges);
+                encode_card_slot(
+                    slot_words,
+                    resolved,
+                    records_base,
+                    slot_limit,
+                    carry_ranges,
+                    vsharp_ref,
+                );
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
@@ -1319,7 +1434,8 @@ pub(crate) fn in_copy(at: u64, len: u64) -> bool {
 
 /// Remaps a title view-heap address into its `heap_copy` 32-bit locator on
 /// the CPU so shaders can load descriptors directly with zero per-descriptor
-/// remap SALU; returns `direct` unchanged when outside `heap_copy`.
+/// remap SALU; returns `null_locator()` when `records_vsharp()` is active and
+/// `at` is outside `heap_copy`, or `direct` unchanged otherwise.
 #[inline]
 pub(crate) fn remap_locator(at: u64, direct: u32) -> u32 {
     let bytes = COPY_OF[1].load(Acquire);
@@ -1329,7 +1445,11 @@ pub(crate) fn remap_locator(at: u64, direct: u32) -> u32 {
             return COPY_TO.load(Relaxed).wrapping_add((at - start) as u32);
         }
     }
-    direct
+    if victory_shader::emit::records_vsharp() {
+        null_locator()
+    } else {
+        direct
+    }
 }
 
 /// Where the copy of the heap at `start` of `count` records is: made, filled
@@ -1341,11 +1461,11 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
     }
     let bytes = count as usize * 32;
     let mut copy = HEAP_COPY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(c) = copy.as_ref()
-        && c.start == start
-        && c.bytes == bytes
+    if let Some(hc) = copy.as_ref()
+        && hc.start == start
+        && hc.bytes == bytes
     {
-        return Some(c.at);
+        return Some(hc.at);
     }
     let row = table()?;
     // Records are found by 32-bit locators: title addresses less the space
@@ -1356,28 +1476,59 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
     };
     let (from, size) = (locator(start)?, u32::try_from(bytes).ok()?);
     locator(start + bytes as u64)?;
-    // A copy that is too small for another heap is not given back (a heap
-    // goes rarely, and a list in flight may still read it).
-    let (at, room) = match copy.take() {
-        Some(c) if c.room >= bytes => (c.at, c.room),
-        _ => match crate::um::own_records_reach(bytes) {
-            Some(at) => (at, bytes),
-            None => {
-                tracing::warn!(
-                    mb = bytes >> 20,
-                    "records: no room on the card for a copy of the view heap; records are read in title memory"
-                );
-                return None;
-            }
-        },
+    let (at, room, to, fallback, card) = if victory_shader::emit::records_vsharp() {
+        let max_slots = victory_shader::emit::VSHARP_HEAP_SLOTS;
+        if count > max_slots {
+            tracing::error!(
+                count,
+                max_slots,
+                "records: title view heap exceeds HostHeap V# region; cannot map heap_copy"
+            );
+            return None;
+        }
+        let base_slot = victory_shader::emit::VSHARP_HEAP_BASE;
+        let at = c.host.slot_cpu_ptr(base_slot);
+        let room = max_slots as usize * 32;
+        if let Some(prev) = copy.as_ref()
+            && prev.bytes > bytes
+        {
+            // Zero any shrunk tail so stale slots cannot survive.
+            unsafe { std::ptr::write_bytes((at + bytes) as *mut u8, 0, prev.bytes - bytes) };
+        }
+        (
+            at,
+            room,
+            base_slot * 32,
+            victory_shader::emit::VSHARP_NULL * 32,
+            true,
+        )
+    } else {
+        // A copy that is too small for another heap is not given back (a heap
+        // goes rarely, and a list in flight may still read it).
+        let (at, room) = match copy.take() {
+            Some(c) if c.room >= bytes => (c.at, c.room),
+            _ => match crate::um::own_records_reach(bytes) {
+                Some(at) => (at, bytes),
+                None => {
+                    tracing::warn!(
+                        mb = bytes >> 20,
+                        "records: no room on the card for a copy of the view heap; records are read in title memory"
+                    );
+                    return None;
+                }
+            },
+        };
+        let to = locator(at as u64)?;
+        crate::um::mirror_at(at as u64, bytes as u64)?;
+        (at, room, to, 0, crate::um::dedicated_vram(at, bytes))
     };
-    let to = locator(at as u64)?;
-    crate::um::mirror_at(at as u64, bytes as u64)?;
     // Initial fill: resolve, refcount & pre-validate every slot in L1 64-slot
     // chunks so `heap_copy` holds exact card-encoded records from draw 0.
     let records_base = victory_shader::emit::records();
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
+    let vsharp = vsharp_encode_ctx();
+    let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
     const CHUNK: usize = 64;
     let mut buf = [[0u32; 8]; CHUNK];
     let mut pos = 0u32;
@@ -1407,19 +1558,21 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
                 records_base,
                 slot_limit,
                 carry_ranges,
+                vsharp_ref,
             );
         }
         unsafe { copy_slots(buf.as_ptr() as usize, at + off, chunk_bytes) };
         pos += batch as u32;
     }
-    let words = [from, size, to, 0];
+    let words = [from, size, to, fallback];
     // SAFETY: the table's row past its entries and shapes.
     unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile(words) };
     tracing::info!(
         heap = format_args!("{start:#x}"),
         copy = format_args!("{at:#x}"),
         mb = bytes >> 20,
-        card = crate::um::dedicated_vram(at, bytes),
+        card,
+        vsharp = victory_shader::emit::records_vsharp(),
         "records: the card reads the view heap's records in a copy on the card"
     );
     *copy = Some(HeapCopy {
@@ -1444,7 +1597,7 @@ pub(crate) fn heap_gone(start: u64) {
         && let Some(row) = table()
     {
         // SAFETY: the table's row past its entries and shapes.
-        unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile([0; 4]) };
+        unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile([0, 0, 0, null_locator()]) };
         c.start = 0;
         COPY_OF[1].store(0, Release);
     }
@@ -1460,9 +1613,11 @@ fn side() -> Option<&'static Side> {
     SIDE_SPACE
         .get_or_init(|| {
             let at = crate::um::own(SIDE, false);
-            match at {
-                Some(at) => tracing::info!(at = format_args!("{at:#x}"), mb = SIDE >> 20, "records: memory of ours among the title's, for what it keeps outside the card's reach"),
-                None => tracing::warn!("records: no memory of ours among the title's; what it keeps outside the card's reach reads nothing"),
+            if let Some(at) = at {
+                let _ = crate::um::mirror_at(at as u64, SIDE as u64);
+                tracing::info!(at = format_args!("{at:#x}"), mb = SIDE >> 20, "records: memory of ours among the title's, for what it keeps outside the card's reach");
+            } else {
+                tracing::warn!("records: no memory of ours among the title's; what it keeps outside the card's reach reads nothing");
             }
             at.map(|at| Side { at, next: AtomicUsize::new(0) })
         })
@@ -1486,6 +1641,70 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
             return Some(side.at + from);
         }
     }
+}
+
+static VSHARP_UAV_NEXT: AtomicU32 = AtomicU32::new(0);
+static VSHARP_ASIDE_NEXT: AtomicU32 = AtomicU32::new(0);
+
+fn alloc_vsharp_ring(
+    next: &AtomicU32,
+    base: u32,
+    cap: u32,
+    bytes: usize,
+) -> Option<(usize, u32)> {
+    let slots = bytes.div_ceil(32) as u32;
+    if slots == 0 || slots > cap / 4 {
+        return None;
+    }
+    let c = canon();
+    loop {
+        let at = next.load(Relaxed);
+        let (from, to) = if at + slots > cap {
+            (0, slots)
+        } else {
+            (at, at + slots)
+        };
+        if next.compare_exchange(at, to, AcqRel, Relaxed).is_ok() {
+            let slot = base + from;
+            return Some((c.host.slot_cpu_ptr(slot), slot * 32));
+        }
+    }
+}
+
+/// Allocates `bytes` of 32-byte descriptor table slots for `beside` (uncovered,
+/// CPU-only, or secondary-heap tables), returning `(cpu_ptr, shader_locator)`.
+pub(crate) fn aside_table(bytes: usize) -> Option<(usize, u32)> {
+    if victory_shader::emit::records_vsharp() {
+        return alloc_vsharp_ring(
+            &VSHARP_ASIDE_NEXT,
+            victory_shader::emit::VSHARP_ASIDE_BASE,
+            victory_shader::emit::VSHARP_ASIDE_SLOTS,
+            bytes,
+        );
+    }
+    let to = aside(bytes)?;
+    Some((
+        to,
+        (to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32,
+    ))
+}
+
+/// Allocates `bytes` of 32-byte descriptor table slots for compute UAV
+/// snapshots (`beside_uav`), returning `(cpu_ptr, shader_locator)`.
+pub(crate) fn uav_aside_table(bytes: usize) -> Option<(usize, u32)> {
+    if victory_shader::emit::records_vsharp() {
+        return alloc_vsharp_ring(
+            &VSHARP_UAV_NEXT,
+            victory_shader::emit::VSHARP_UAV_BASE,
+            victory_shader::emit::VSHARP_UAV_SLOTS,
+            bytes,
+        );
+    }
+    let to = uav_aside(bytes)?;
+    Some((
+        to,
+        (to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32,
+    ))
 }
 
 fn uav_side() -> Option<&'static Side> {
@@ -1623,7 +1842,7 @@ mod tests {
 
         // 1. Valid texture: word3 = clamped resolved slot, words 4..6 zeroed to null range.
         let mut tex = [VIEW_TAG, 10, 20, 99, 0x111, 0x222, 0x333, 0x444];
-        encode_card_slot(&mut tex, 42, records_base, limit, true);
+        encode_card_slot(&mut tex, 42, records_base, limit, true, None);
         assert_eq!(&tex[..4], &[VIEW_TAG, 10, 20, 42]);
         assert_eq!(&tex[4..7], &[0, 0, records_base]);
 
@@ -1641,7 +1860,7 @@ mod tests {
             tail[2],
             tail[3],
         ];
-        encode_card_slot(&mut buf, 777, records_base, limit, true);
+        encode_card_slot(&mut buf, 777, records_base, limit, true, None);
         assert_eq!(buf[3], 0);
         assert_eq!(buf[4], tail[0]);
         assert_eq!(buf[5], 512);
@@ -1658,7 +1877,7 @@ mod tests {
             tail[2],
             tail[3],
         ];
-        encode_card_slot(&mut typed, 88, records_base, limit, true);
+        encode_card_slot(&mut typed, 88, records_base, limit, true, None);
         assert_eq!(typed[3], 88);
         assert_eq!(typed[4], tail[0]);
         assert_eq!(typed[5], 512);
@@ -1666,7 +1885,7 @@ mod tests {
 
         // 4. Empty / zero / torn slot: word3 = 0, words 4..6 = [0, 0, records_base].
         let mut empty = [0u32; 8];
-        encode_card_slot(&mut empty, 99, records_base, limit, true);
+        encode_card_slot(&mut empty, 99, records_base, limit, true, None);
         assert_eq!(empty[3], 0);
         assert_eq!(&empty[4..7], &[0, 0, records_base]);
 
@@ -1680,8 +1899,51 @@ mod tests {
             tail[2],
             second ^ RECORD_RANGE_MARK ^ 1,
         ];
-        encode_card_slot(&mut torn, 0, records_base, limit, true);
+        encode_card_slot(&mut torn, 0, records_base, limit, true, None);
         assert_eq!(torn[3], 0);
         assert_eq!(&torn[4..7], &[0, 0, records_base]);
+
+        // 5. Direct V# encoding mode: writes 16-byte hardware V# in words[4..8]
+        //    and all-zero null V# for textures / invalid / unmapped chunks.
+        let mut chunks = [(0u64, 0u64); victory_shader::emit::RECORDS_CHUNKS as usize];
+        let chunk = (tail[2] & 63) as usize;
+        chunks[chunk] = (0x8001_0000_0000, 0xF000_0000);
+        let dw3 = 0x3001_6FAC;
+        let mut vbuf = [
+            VIEW_TAG,
+            first,
+            second,
+            BUFFER | high,
+            tail[0],
+            tail[1],
+            tail[2],
+            tail[3],
+        ];
+        encode_card_slot(
+            &mut vbuf,
+            0,
+            records_base,
+            limit,
+            true,
+            Some((&chunks, 0, dw3)),
+        );
+        let expected_va = chunks[chunk].0 + u64::from(tail[0]);
+        assert_eq!(vbuf[3], 0);
+        assert_eq!(vbuf[4], expected_va as u32);
+        assert_eq!(vbuf[5], (expected_va >> 32) as u32 & 0xFFFF);
+        assert_eq!(vbuf[6], 512);
+        assert_eq!(vbuf[7], dw3);
+
+        let mut vtex = [VIEW_TAG, 10, 20, 99, 0x111, 0x222, 0x333, 0x444];
+        encode_card_slot(
+            &mut vtex,
+            42,
+            records_base,
+            limit,
+            true,
+            Some((&chunks, 0, dw3)),
+        );
+        assert_eq!(&vtex[..4], &[VIEW_TAG, 10, 20, 42]);
+        assert_eq!(&vtex[4..8], &[0, 0, 0, 0]);
     }
 }

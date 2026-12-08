@@ -1842,7 +1842,7 @@ impl State {
                             crate::records::count(crate::records::UNPLANNED, 1);
                             crate::records::remap_locator(*handle, direct as u32)
                         }
-                        None => 0,
+                        None => crate::records::null_locator(),
                     }
                 }
                 Some(heap) => (handle - heap.start) as u32,
@@ -1851,7 +1851,7 @@ impl State {
                         handle = format_args!("{handle:#x}"),
                         "descriptor table outside the bound heaps"
                     );
-                    0
+                    crate::records::null_locator()
                 }
             },
             (Some(Root::Constants(c)), RootType::Constants) => {
@@ -1865,7 +1865,11 @@ impl State {
                     ?root,
                     "a shader reads a root argument the title did not set"
                 );
-                0
+                if root == RootType::Table {
+                    crate::records::null_locator()
+                } else {
+                    0
+                }
             }
         }
     }
@@ -1891,7 +1895,7 @@ impl State {
         }
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
-                0 => 0,
+                0 => crate::records::null_locator(),
                 h => {
                     let start = crate::descriptor::heap(h as This).start;
                     let direct = start
@@ -3046,10 +3050,11 @@ impl State {
                 // PortHeap above the GPU's direct 3.5 GiB reach: copy the table
                 // into the reachable aside ring, just like CPU-only reservations.
                 let n = group.max_dword / 8 + 1;
-                if self.heap_of(table).is_some_and(|h| {
-                    h.index(table)
-                        .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some(copy) = self.beside(list, table, n, &[])
+                if let Some(avail) = self
+                    .heap_of(table)
+                    .and_then(|h| h.index(table).map(|i| h.count().saturating_sub(i)))
+                    .filter(|&avail| avail > 0)
+                    && let Some(copy) = self.beside_n(list, table, n, avail.min(n), &[])
                 {
                     made.push((
                         group.slot,
@@ -3079,10 +3084,11 @@ impl State {
                 ));
             } else if crate::records::copy_wanted() {
                 let n = group.max_dword / 8 + 1;
-                if self.heap_of(table).is_some_and(|h| {
-                    h.index(table)
-                        .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some(copy) = self.beside(list, table, n, &[])
+                if let Some(avail) = self
+                    .heap_of(table)
+                    .and_then(|h| h.index(table).map(|i| h.count().saturating_sub(i)))
+                    .filter(|&avail| avail > 0)
+                    && let Some(copy) = self.beside_n(list, table, n, avail.min(n), &[])
                 {
                     made.push((
                         group.slot,
@@ -3090,11 +3096,26 @@ impl State {
                     ));
                     continue;
                 }
-                crate::um::heat(table, len, crate::um::Reader::Table);
-                made.push((
-                    group.slot,
-                    self.scan(list, c, group, table, direct as u32, false, compute),
-                ));
+                if victory_shader::emit::records_vsharp() {
+                    made.push((
+                        group.slot,
+                        self.scan(
+                            list,
+                            c,
+                            group,
+                            table,
+                            crate::records::null_locator(),
+                            false,
+                            compute,
+                        ),
+                    ));
+                } else {
+                    crate::um::heat(table, len, crate::um::Reader::Table);
+                    made.push((
+                        group.slot,
+                        self.scan(list, c, group, table, direct as u32, false, compute),
+                    ));
+                }
             } else {
                 crate::um::heat(table, len, crate::um::Reader::Table);
                 made.push((
@@ -3312,12 +3333,12 @@ impl State {
     }
 
     /// Snapshots only the slots named in `slots` (`by_descriptor`) of a
-    /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside`) so
-    /// subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight dispatches
-    /// without paying PCIe GPU reads or copying unused slots.
+    /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside_table`)
+    /// so subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight
+    /// dispatches without paying PCIe GPU reads or copying unused slots.
     fn beside_uav(&self, table: u64, n: u32, slots: &[(u32, usize)]) -> Option<u32> {
         let bytes = n as usize * 32;
-        let to = crate::records::uav_aside(bytes)?;
+        let (to, locator) = crate::records::uav_aside_table(bytes)?;
         for &(k, _) in slots {
             if k < n {
                 let off = k as usize * 32;
@@ -3326,15 +3347,34 @@ impl State {
                 unsafe { crate::records::copy_resolved_slots(table as usize + off, to + off, 32) };
             }
         }
-        Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
+        Some(locator)
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
+        self.beside_n(list, table, n, n, uncovered)
+    }
+
+    fn beside_n(
+        &mut self,
+        list: &HostList,
+        table: u64,
+        n: u32,
+        copy_n: u32,
+        uncovered: &[u32],
+    ) -> Option<u32> {
         let bytes = n as usize * 32;
-        let to = crate::records::aside(bytes)?;
-        // SAFETY: `bytes` is a multiple of 32 and `aside` never overlaps `table`.
-        unsafe { crate::records::copy_resolved_slots(table as usize, to, bytes) };
+        let copy_bytes = copy_n.min(n) as usize * 32;
+        let (to, locator) = crate::records::aside_table(bytes)?;
+        // SAFETY: `copy_bytes` is a multiple of 32 and `aside` never overlaps `table`.
+        unsafe { crate::records::copy_resolved_slots(table as usize, to, copy_bytes) };
+        if copy_bytes < bytes {
+            // SAFETY: remaining tail `[copy_bytes..bytes)` is inside the allocated ring slice.
+            unsafe { std::ptr::write_bytes((to + copy_bytes) as *mut u8, 0, bytes - copy_bytes) };
+        }
         for &k in uncovered {
+            if k >= copy_n {
+                continue;
+            }
             let record = (to + k as usize * 32) as *mut [u32; 8];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {
                 let len = if len < 1 << 14 {
@@ -3366,7 +3406,7 @@ impl State {
             crate::records::encode_slot(&mut words, 0);
             unsafe { record.write(words) };
         }
-        Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
+        Some(locator)
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
