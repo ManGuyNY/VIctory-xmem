@@ -175,23 +175,12 @@ static MIRROR_CHUNK_BYTES: [AtomicU64; victory_shader::emit::RECORDS_CHUNKS as u
 static MISSING_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static RESYNC_HEAP_COPY: AtomicBool = AtomicBool::new(false);
 
-fn mirror_chunks_snapshot() -> [(u64, u64); victory_shader::emit::RECORDS_CHUNKS as usize] {
-    let mut out = [(0u64, 0u64); victory_shader::emit::RECORDS_CHUNKS as usize];
-    for i in 0..out.len() {
-        let va = MIRROR_CHUNK_VA[i].load(Acquire);
-        if va != 0 {
-            out[i] = (va, MIRROR_CHUNK_BYTES[i].load(Relaxed));
-        }
-    }
-    out
-}
-
-fn vsharp_encode_ctx() -> Option<([(u64, u64); victory_shader::emit::RECORDS_CHUNKS as usize], u32, u32)> {
+#[inline]
+fn vsharp_encode_ctx() -> Option<(u32, u32)> {
     if !victory_shader::emit::records_vsharp() {
         return None;
     }
-    let (dw1_hi, dw3) = crate::descriptor::host::vsharp_template()?;
-    Some((mirror_chunks_snapshot(), dw1_hi, dw3))
+    crate::descriptor::host::vsharp_template()
 }
 
 /// Safe null descriptor-table locator: `VSHARP_NULL * 32` when `records_vsharp()`
@@ -1046,7 +1035,6 @@ fn process_runs(
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
-    let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
     let (split, jobs) = partition_runs(runs, count, max_run, target_job);
     const CHUNK: usize = 64;
     crate::jobs::each_view(true, jobs.len(), &|n| {
@@ -1095,7 +1083,7 @@ fn process_runs(
                             records_base,
                             slot_limit,
                             carry_ranges,
-                            vsharp_ref,
+                            vsharp,
                         );
                     }
                     // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
@@ -1281,7 +1269,7 @@ pub(crate) fn encode_card_slot(
     records_base: u32,
     slot_limit: u32,
     carry_ranges: bool,
-    vsharp: Option<(&[(u64, u64); victory_shader::emit::RECORDS_CHUNKS as usize], u32, u32)>,
+    vsharp: Option<(u32, u32)>,
 ) {
     use victory_shader::emit::{RECORD_RANGE_MARK, RECORDS_CHUNKS};
     let head_ok = words[0] == VIEW_TAG;
@@ -1298,12 +1286,17 @@ pub(crate) fn encode_card_slot(
         let range_ok = head_ok
             && ((words[6] ^ words[1]) & check_mask) == 0
             && (words[7] ^ words[2]) == RECORD_RANGE_MARK;
-        if let Some((chunks, dw1_hi, dw3)) = vsharp {
+        if let Some((dw1_hi, dw3)) = vsharp {
             if range_ok {
                 let base = words[4];
                 let len = words[5];
                 let chunk = (words[6] & (RECORDS_CHUNKS - 1)) as usize;
-                let (chunk_va, chunk_bytes) = chunks[chunk];
+                let chunk_va = MIRROR_CHUNK_VA[chunk].load(Acquire);
+                let chunk_bytes = if chunk_va != 0 {
+                    MIRROR_CHUNK_BYTES[chunk].load(Relaxed)
+                } else {
+                    0
+                };
                 if len != 0 && chunk_va != 0 && u64::from(base) < chunk_bytes {
                     let va = chunk_va + u64::from(base);
                     let max_len = (chunk_bytes - u64::from(base)).min(u64::from(u32::MAX)) as u32;
@@ -1341,15 +1334,13 @@ pub(crate) fn encode_card_slot(
 #[inline]
 pub(crate) fn encode_slot(words: &mut [u32; 8], resolved: u32) {
     if copy_wanted() {
-        let vsharp = vsharp_encode_ctx();
-        let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
         encode_card_slot(
             words,
             resolved,
             victory_shader::emit::records(),
             victory_shader::emit::view_heap_limit(),
             victory_shader::emit::records_carry_ranges(),
-            vsharp_ref,
+            vsharp_encode_ctx(),
         );
     }
 }
@@ -1368,17 +1359,19 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
-    let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
     let total = bytes / 32;
-    let mut buf = [[0u32; 8]; CHUNK];
+    let mut buf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
+    let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
     let mut pos = 0usize;
     while pos < total {
         let batch = (total - pos).min(CHUNK);
         let off = pos * 32;
         let chunk_bytes = batch * 32;
-        // SAFETY: caller's bounds; `buf` holds `CHUNK` 32-byte slots.
-        unsafe { copy_slots(from + off, buf.as_mut_ptr() as usize, chunk_bytes) };
-        for slot_words in &mut buf[..batch] {
+        // SAFETY: caller's bounds; `buf_ptr` holds `CHUNK` 32-byte slots.
+        unsafe { copy_slots(from + off, buf_ptr as usize, chunk_bytes) };
+        // SAFETY: `copy_slots` just initialized `buf_ptr[..batch]`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, batch) };
+        for slot_words in slice {
             let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
             let resolved = if viewed(&head) {
                 resolve(c, &head)
@@ -1392,15 +1385,82 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
                     records_base,
                     slot_limit,
                     carry_ranges,
-                    vsharp_ref,
+                    vsharp,
                 );
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
         }
-        // SAFETY: caller's bounds; `buf` does not overlap `to`.
-        unsafe { copy_slots(buf.as_ptr() as usize, to + off, chunk_bytes) };
+        // SAFETY: caller's bounds; `buf_ptr` does not overlap `to`.
+        unsafe { copy_slots(buf_ptr as usize, to + off, chunk_bytes) };
         pos += batch;
+    }
+}
+
+/// Snapshots only the sorted, deduplicated slot indices in `slots` (`k < n`)
+/// from `from` to `to`, hoisting context setup once per table and batching
+/// contiguous runs into single AVX write-combining bursts.
+///
+/// # Safety
+/// Both `from` and `to` span `n * 32` valid bytes and do not overlap.
+pub(crate) unsafe fn copy_resolved_sparse_slots(
+    from: usize,
+    to: usize,
+    n: u32,
+    slots: &[(u32, usize)],
+) {
+    const CHUNK: usize = 64;
+    let c = canon();
+    let prevalidate = copy_wanted();
+    let records_base = victory_shader::emit::records();
+    let slot_limit = victory_shader::emit::view_heap_limit();
+    let carry_ranges = victory_shader::emit::records_carry_ranges();
+    let vsharp = vsharp_encode_ctx();
+    let mut buf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
+    let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
+    let mut i = 0usize;
+    while i < slots.len() {
+        let first = slots[i].0;
+        if first >= n {
+            break;
+        }
+        let mut run = 1usize;
+        while i + run < slots.len()
+            && run < CHUNK
+            && slots[i + run].0 == first + run as u32
+            && slots[i + run].0 < n
+        {
+            run += 1;
+        }
+        let off = first as usize * 32;
+        let chunk_bytes = run * 32;
+        // SAFETY: `first + run <= n`, both ranges hold `n * 32` bytes and do not overlap.
+        unsafe { copy_slots(from + off, buf_ptr as usize, chunk_bytes) };
+        // SAFETY: `copy_slots` just initialized `buf_ptr[..run]`.
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, run) };
+        for slot_words in slice {
+            let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
+            let resolved = if viewed(&head) {
+                resolve(c, &head)
+            } else {
+                0
+            };
+            if prevalidate {
+                encode_card_slot(
+                    slot_words,
+                    resolved,
+                    records_base,
+                    slot_limit,
+                    carry_ranges,
+                    vsharp,
+                );
+            } else if resolved != 0 {
+                slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
+            }
+        }
+        // SAFETY: `first + run <= n`; `buf_ptr` does not overlap `to`.
+        unsafe { copy_slots(buf_ptr as usize, to + off, chunk_bytes) };
+        i += run;
     }
 }
 
@@ -1584,7 +1644,6 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
-    let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
     const CHUNK: usize = 64;
     let mut buf = [[0u32; 8]; CHUNK];
     let mut pos = 0u32;
@@ -1614,7 +1673,7 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
                 records_base,
                 slot_limit,
                 carry_ranges,
-                vsharp_ref,
+                vsharp,
             );
         }
         unsafe { copy_slots(buf.as_ptr() as usize, at + off, chunk_bytes) };
@@ -1961,9 +2020,9 @@ mod tests {
 
         // 5. Direct V# encoding mode: writes 16-byte hardware V# in words[4..8]
         //    and all-zero null V# for textures / invalid / unmapped chunks.
-        let mut chunks = [(0u64, 0u64); victory_shader::emit::RECORDS_CHUNKS as usize];
         let chunk = (tail[2] & 63) as usize;
-        chunks[chunk] = (0x8001_0000_0000, 0xF000_0000);
+        let prev_va = MIRROR_CHUNK_VA[chunk].swap(0x8001_0000_0000, AcqRel);
+        let prev_bytes = MIRROR_CHUNK_BYTES[chunk].swap(0xF000_0000, AcqRel);
         let dw3 = 0x3001_6FAC;
         let mut vbuf = [
             VIEW_TAG,
@@ -1975,15 +2034,8 @@ mod tests {
             tail[2],
             tail[3],
         ];
-        encode_card_slot(
-            &mut vbuf,
-            0,
-            records_base,
-            limit,
-            true,
-            Some((&chunks, 0, dw3)),
-        );
-        let expected_va = chunks[chunk].0 + u64::from(tail[0]);
+        encode_card_slot(&mut vbuf, 0, records_base, limit, true, Some((0, dw3)));
+        let expected_va = 0x8001_0000_0000u64 + u64::from(tail[0]);
         assert_eq!(vbuf[3], 0);
         assert_eq!(vbuf[4], expected_va as u32);
         assert_eq!(vbuf[5], (expected_va >> 32) as u32 & 0xFFFF);
@@ -1991,15 +2043,10 @@ mod tests {
         assert_eq!(vbuf[7], dw3);
 
         let mut vtex = [VIEW_TAG, 10, 20, 99, 0x111, 0x222, 0x333, 0x444];
-        encode_card_slot(
-            &mut vtex,
-            42,
-            records_base,
-            limit,
-            true,
-            Some((&chunks, 0, dw3)),
-        );
+        encode_card_slot(&mut vtex, 42, records_base, limit, true, Some((0, dw3)));
         assert_eq!(&vtex[..4], &[VIEW_TAG, 10, 20, 42]);
         assert_eq!(&vtex[4..8], &[0, 0, 0, 0]);
+        MIRROR_CHUNK_BYTES[chunk].store(prev_bytes, Release);
+        MIRROR_CHUNK_VA[chunk].store(prev_va, Release);
     }
 }

@@ -1523,8 +1523,12 @@ pub(crate) struct HostList {
     rb_dirty: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any copy/resolve/clear/twin/upload since reset.
     had_copies: std::sync::atomic::AtomicBool,
+    /// Whether this list recorded a renderable texture copy/resolve/twin copy since reset.
+    had_rb_copies: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any graphics draw/clear/resolve since reset.
     had_draws: std::sync::atomic::AtomicBool,
+    /// Whether this list bound an index buffer or recorded an indexed draw since reset.
+    had_indexed: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any indirect execution since reset.
     had_indirect: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
@@ -1868,92 +1872,173 @@ pub(crate) fn note_same_queue_joint_skipped() {
 /// Summary of work before and after a joined submission boundary.
 #[derive(Clone, Copy)]
 struct JointBefore {
-    draws: bool,
-    copies: bool,
-    after_pfp: bool,
+    before_draws: bool,
+    before_rb_copies: bool,
+    before_buf_copies: bool,
+    after_draws: bool,
+    after_copies: bool,
+    after_indexed: bool,
 }
 
 impl JointBefore {
     #[cfg(test)]
     const ALL: Self = Self {
-        draws: true,
-        copies: true,
-        after_pfp: true,
+        before_draws: true,
+        before_rb_copies: true,
+        before_buf_copies: true,
+        after_draws: true,
+        after_copies: true,
+        after_indexed: true,
     };
 
     fn between(before: &[&HostList], after: &[&HostList]) -> Self {
         if before.is_empty() {
             return Self {
-                draws: true,
-                copies: true,
-                after_pfp: true,
+                before_draws: true,
+                before_rb_copies: true,
+                before_buf_copies: true,
+                after_draws: true,
+                after_copies: true,
+                after_indexed: true,
             };
         }
+        let before_draws = before.iter().any(|l| l.had_draws());
+        let before_rb_copies = before.iter().any(|l| l.had_rb_copies());
+        let before_buf_copies = !before_rb_copies && before.iter().any(|l| l.had_copies());
+        let after_draws = after.iter().any(|l| l.had_draws() || l.has_twins());
+        let after_copies = after.iter().any(|l| l.had_copies() || l.has_prelude_copies());
+        // Indirect argument buffers are read by our compute clamp shaders
+        // (covered by `COMPUTE_SHADING` / `SHADER_RESOURCE`, followed by
+        // `waits::CLAMPED` `PFP_SYNC_ME`), and mesh shaders do not read IA
+        // index buffers; joints only need `INDEX_INPUT` PFP sync when a
+        // subsequent list actually binds/reads an index buffer.
+        let after_indexed = after.iter().any(|l| l.had_indexed());
         Self {
-            draws: before.iter().any(|l| l.had_draws()),
-            copies: before.iter().any(|l| l.had_copies()),
-            // Indirect argument buffers are read by our compute clamp shaders
-            // (covered by `ALL_SHADING` / `SHADER_RESOURCE`, followed by
-            // `waits::CLAMPED` `PFP_SYNC_ME`), so joints only need PFP sync
-            // when a subsequent list runs graphics draws (index buffers / RTAS).
-            after_pfp: after.iter().any(|l| l.had_draws()),
+            before_draws,
+            before_rb_copies,
+            before_buf_copies,
+            after_draws,
+            after_copies,
+            after_indexed,
         }
     }
 }
 
-fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, before: JointBefore) {
+fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) {
     #[cfg(feature = "diagnostics")]
     let _port = rtstamps::port(|| list, "port: joint");
     let precise = crate::waits::precise()
         .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
         .flatten();
     if let Some(precise) = precise {
-        if !before.draws && !before.copies {
+        if !jb.before_draws && !jb.before_rb_copies {
             JOINTS_COMPUTE.fetch_add(1, Ordering::Relaxed);
         } else {
             HOST_BARRIERS[0].fetch_add(1, Ordering::Relaxed);
         }
-        let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
-        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
-        if before.draws {
+        let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+        if jb.before_draws {
             sync_before |= D3D12_BARRIER_SYNC_DRAW.0;
             access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
                 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
         }
-        if before.copies {
+        if jb.before_rb_copies {
             sync_before |= D3D12_BARRIER_SYNC_COPY.0
                 | D3D12_BARRIER_SYNC_RESOLVE.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
             access_before |=
                 D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
         }
-        let mut sync_after = D3D12_BARRIER_SYNC_ALL_SHADING.0
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-            | D3D12_BARRIER_SYNC_COPY.0
-            | D3D12_BARRIER_SYNC_RESOLVE.0
-            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-            | D3D12_BARRIER_SYNC_RENDER_TARGET.0
-            | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+        let mut sync_after = if jb.after_draws {
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+        } else {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        };
         let mut access_after = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
-            | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
-            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
-            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-            | D3D12_BARRIER_ACCESS_COPY_DEST.0
-            | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
-            | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
-            | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
-        if before.after_pfp {
-            sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0
-                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
+        if jb.after_draws {
+            access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0;
+            // Only flush/invalidate CB/DB on dst when `before` actually wrote
+            // via CB/DB or renderable copies; UAV->RT/DS transitions in `after`'s
+            // prelude and `radv_CmdBeginRendering` handle STORAGE attachments
+            // without forcing bogus CB/DB drains on compute-only joints.
+            if jb.before_draws || jb.before_rb_copies {
+                sync_after |= D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+                access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+            }
+        }
+        if jb.after_copies {
+            sync_after |= D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+            access_after |=
+                D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0;
+            if jb.after_draws {
+                sync_after |= D3D12_BARRIER_SYNC_RESOLVE.0;
+                access_after |= D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+            }
+        }
+        if jb.after_indexed {
+            sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
             access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+        }
+        // When `before` only ran buffer/non-renderable copies (no draws or
+        // renderable copies), emit the `COPY_DEST` flush as a `BUFFER` barrier
+        // alongside the `COMPUTE` global barrier so RADV skips bogus CB/DB/INV_L2.
+        if jb.before_buf_copies && !jb.before_draws && !jb.before_rb_copies {
+            if let Some(sentinel) = crate::waits::buffer_sentinel() {
+                let global = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sync_before),
+                    SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+                    AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+                    AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+                };
+                // SAFETY: `sentinel` outlives `list.Barrier` and `ManuallyDrop` never drops.
+                let buf = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(
+                        D3D12_BARRIER_SYNC_COPY.0
+                            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+                    ),
+                    SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+                    AccessBefore: D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_COPY_DEST.0
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+                    ),
+                    AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+                    pResource: std::mem::ManuallyDrop::new(Some(unsafe {
+                        std::ptr::read(sentinel)
+                    })),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                unsafe {
+                    precise.Barrier(&[
+                        D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: &global,
+                            },
+                        },
+                        D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pBufferBarriers: &buf,
+                            },
+                        },
+                    ]);
+                }
+                return;
+            }
+            sync_before |= D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+            access_before |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
         }
         let barrier = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sync_before),
@@ -4395,7 +4480,9 @@ impl Host {
                 )),
                 rb_dirty: std::sync::atomic::AtomicBool::new(true),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
+                had_rb_copies: std::sync::atomic::AtomicBool::new(false),
                 had_draws: std::sync::atomic::AtomicBool::new(false),
+                had_indexed: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
@@ -4654,7 +4741,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, true);
     }
 
     /// A queue's submission with [`Flight`]: the host lists `lists`, taken
@@ -4694,7 +4781,7 @@ impl Host {
                 .chain(order.iter().map(|&i| lists[i].host()))
                 .collect();
             let parts: Vec<usize> = parts.iter().map(|part| part + riders.len()).collect();
-            self.submit(&runs, &parts, true)
+            self.submit(&runs, &parts, true, true)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -4756,7 +4843,9 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        // Host-only display/present/FSR4 lists never read the title's descriptor
+        // heap, so skip triggering a synchronous heap-sync round on Present.
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
             return 0;
         };
         let number = sent.number;
@@ -4842,6 +4931,7 @@ impl Host {
         runs: &[&HostList],
         parts: &[usize],
         late: bool,
+        sync_heaps: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -4881,10 +4971,10 @@ impl Host {
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
-        let heaps_synced = match crate::port_journal::needed() {
+        let heaps_synced = sync_heaps.then(|| match crate::port_journal::needed() {
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
-        };
+        });
         stage.next("submit: the sweep");
         // Idle sweep runs on its own background thread (`victory-sweep`) so
         // submitting never stalls behind a full GPU settle or texture table
@@ -4949,7 +5039,8 @@ impl Host {
         for (i, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air);
             let joint_before = if merge_joints && part_idx < parts.len() && parts[part_idx] == i {
-                let jb = JointBefore::between(&runs[prev_part..i], &runs[i..]);
+                let next_cut = parts.get(part_idx + 1).copied().unwrap_or(runs.len());
+                let jb = JointBefore::between(&runs[prev_part..i], &runs[i..next_cut]);
                 prev_part = i;
                 part_idx += 1;
                 merged_joints += 1;
@@ -4980,14 +5071,16 @@ impl Host {
             shadow.placed_copy(at, &bytes);
         }
         split.part(split::CARD);
-        stage.next("submit: waiting for the heaps' records");
-        let heaps_began = crate::clock::Instant::now();
-        drop(heaps_synced);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
-        crate::records::before_send();
+        if let Some(heaps_synced) = heaps_synced {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = crate::clock::Instant::now();
+            drop(heaps_synced);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
+            crate::records::before_send();
+        }
         split.part(split::HEAPS);
         let prepared = crate::clock::Instant::now();
         stage.next("submit: sending");
@@ -5038,9 +5131,11 @@ impl Host {
                             let mut prev = 0usize;
                             parts
                                 .iter()
-                                .filter_map(|&n| firsts.get(n).map(|_| n))
-                                .map(|part| {
-                                    let jb = JointBefore::between(&runs[prev..part], &runs[part..]);
+                                .enumerate()
+                                .filter_map(|(idx, &n)| firsts.get(n).map(|_| (idx, n)))
+                                .map(|(idx, part)| {
+                                    let next_cut = parts.get(idx + 1).copied().unwrap_or(runs.len());
+                                    let jb = JointBefore::between(&runs[prev..part], &runs[part..next_cut]);
                                     prev = part;
                                     joint(self, &mut pooled, jb).map(Some)
                                 })
@@ -5549,7 +5644,9 @@ impl HostList {
         );
         self.rb_dirty.store(true, Ordering::Relaxed);
         self.had_copies.store(false, Ordering::Relaxed);
+        self.had_rb_copies.store(false, Ordering::Relaxed);
         self.had_draws.store(false, Ordering::Relaxed);
+        self.had_indexed.store(false, Ordering::Relaxed);
         self.had_indirect.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
@@ -5641,6 +5738,7 @@ impl HostList {
         }
         if (ran | dirty) & (crate::waits::COPIES | crate::waits::CLEARS) != 0 {
             self.had_copies.store(true, Ordering::Relaxed);
+            self.had_rb_copies.store(true, Ordering::Relaxed);
         }
         if (ran | dirty) & crate::waits::DRAWS != 0 {
             self.had_draws.store(true, Ordering::Relaxed);
@@ -5648,6 +5746,14 @@ impl HostList {
         if (ran | dirty) & crate::waits::DRAWS_PIXEL != 0 {
             self.rb_dirty.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Records a pure buffer or non-renderable texture copy (never writes CB/DB).
+    pub(crate) fn ran_buf_copy(&self) {
+        let bits = pack_consumers(crate::waits::COPIES, crate::waits::SHADERS);
+        self.ran.fetch_or(bits, Ordering::Relaxed);
+        self.dirty.fetch_or(bits, Ordering::Relaxed);
+        self.had_copies.store(true, Ordering::Relaxed);
     }
 
     /// Marks that CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes ran on this list.
@@ -5742,9 +5848,36 @@ impl HostList {
         self.had_copies.load(Ordering::Relaxed)
     }
 
+    /// Whether this list recorded any renderable texture copy, resolve, or twin sync since reset.
+    pub(crate) fn had_rb_copies(&self) -> bool {
+        self.had_rb_copies.load(Ordering::Relaxed)
+    }
+
+    /// Whether this list has pending prelude uploads, arena copies, or twin syncs.
+    fn has_prelude_copies(&self) -> bool {
+        self.arena_uses.load(Ordering::Relaxed)
+            || !self.deferred().uploads.is_empty()
+            || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether this list has depth/colour twin syncs that run in its prelude.
+    fn has_twins(&self) -> bool {
+        !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// Whether this list recorded any graphics draw/clear/resolve since reset.
     pub(crate) fn had_draws(&self) -> bool {
         self.had_draws.load(Ordering::Relaxed)
+    }
+
+    /// Notes that this list bound an index buffer or recorded an indexed draw.
+    pub(crate) fn mark_indexed(&self) {
+        self.had_indexed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this list bound an index buffer or recorded an indexed draw since reset.
+    pub(crate) fn had_indexed(&self) -> bool {
+        self.had_indexed.load(Ordering::Relaxed)
     }
 
     /// Notes that this list recorded an indirect draw or dispatch.
@@ -6237,6 +6370,7 @@ impl HostList {
         };
         if !syncs.is_empty() {
             self.had_draws.store(true, Ordering::Relaxed);
+            self.had_rb_copies.store(true, Ordering::Relaxed);
         }
         if !syncs.is_empty() || !uploads.is_empty() || !arena.is_empty() {
             self.had_copies.store(true, Ordering::Relaxed);

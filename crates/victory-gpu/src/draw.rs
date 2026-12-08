@@ -2263,6 +2263,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            list.mark_indexed();
             self.index_set = direct.is_some().then_some(self.index_stamp);
         }
         const RENDER_TARGET: u32 = 0x4;
@@ -3339,14 +3340,9 @@ impl State {
     fn beside_uav(&self, table: u64, n: u32, slots: &[(u32, usize)]) -> Option<u32> {
         let bytes = n as usize * 32;
         let (to, locator) = crate::records::uav_aside_table(bytes)?;
-        for &(k, _) in slots {
-            if k < n {
-                let off = k as usize * 32;
-                // SAFETY: `k < n`, both `table + off` and `to + off` are valid
-                // 32-byte slots and do not overlap.
-                unsafe { crate::records::copy_resolved_slots(table as usize + off, to + off, 32) };
-            }
-        }
+        // SAFETY: `table` and `to` each hold `n * 32` valid bytes and do not overlap;
+        // `slots` (`group.by_descriptor`) is sorted and deduplicated by slot index.
+        unsafe { crate::records::copy_resolved_sparse_slots(table as usize, to, n, slots) };
         Some(locator)
     }
 
@@ -6383,6 +6379,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.mark_indexed();
             #[cfg(feature = "diagnostics")]
             drop(_sample);
             self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));

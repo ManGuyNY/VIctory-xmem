@@ -1285,7 +1285,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
-            list.ran(crate::waits::COPIES);
+            if crate::resource::texture_may_be_renderable(dst) {
+                list.ran(crate::waits::COPIES);
+            } else {
+                list.ran_buf_copy();
+            }
             // As for a region copy: every level.
             twin_copies(list, dst, None);
             #[cfg(feature = "diagnostics")]
@@ -1514,7 +1518,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
-        list.ran(crate::waits::COPIES);
+        if crate::resource::texture_may_be_renderable(dst.resource) {
+            list.ran(crate::waits::COPIES);
+        } else {
+            list.ran_buf_copy();
+        }
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
         twin_copies(list, dst.resource, Some(dst.footprint.offset as u32));
@@ -1621,7 +1629,7 @@ fn read_back(
             host_box,
         )
     };
-    list.ran(crate::waits::COPIES);
+    list.ran_buf_copy();
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2761,12 +2769,19 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         match precise {
             Some(precise) => {
                 let after = asked.after_stages();
-                let (ran, dirty) = list.since_wait_for(after);
+                let has_non_shader_after =
+                    asked.copy_after() || asked.rb_after() || asked.index_after();
+                let track_after = if has_non_shader_after || after == 0 {
+                    crate::waits::SHADERS
+                } else {
+                    after
+                };
+                let (ran, dirty) = list.since_wait_for(track_after);
                 let buf_only = !asked.has_non_buffer();
                 let eff_dirty = if buf_only {
                     dirty
                 } else {
-                    dirty | list.since_tex_wait_for(after)
+                    dirty | list.since_tex_wait_for(track_after)
                 };
                 let ask_all = asked.stages();
                 let ask_war = asked.war();
@@ -2803,7 +2818,9 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                             &crate::waits::after_war_barrier(need_war, after, asked),
                         )
                     };
-                    list.waited_exec_for(need_war, after);
+                    if after != 0 {
+                        list.waited_exec_for(need_war, after);
+                    }
                 } else {
                     let stages = need_mem | need_war;
                     crate::waits::count_opt(if stages != ask_all {
@@ -2824,11 +2841,15 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     if buf_only && !flush_rb && !asked.rb_after() {
                         crate::waits::count_opt(crate::waits::OPT_BUF_RAW);
                         unsafe { crate::waits::record_buffer_or_global(precise, &barrier) };
-                        list.waited_buf_mem_for(stages, after);
+                        if after != 0 {
+                            list.waited_buf_mem_for(stages, after);
+                        }
                     } else {
                         unsafe { crate::waits::record(precise, &barrier) };
-                        list.waited_mem_for(stages, after);
-                        if flush_rb {
+                        if after != 0 {
+                            list.waited_mem_for(stages, after);
+                        }
+                        if flush_rb && asked.rt_before() && asked.ds_before() {
                             list.waited_rb();
                         }
                     }
