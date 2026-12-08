@@ -4758,3 +4758,38 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 
 - **Additional telemetry (`02:44:08..02:45:32`):** `picked_textures` max `touch_wait/settle/page_move = 0.0 / 0.0 / 0.0 ms`; `texture_late` deltas `new_texture 37.69 ms` (`0` `>50 ms`), `sharper_level 38.82 ms` (`0` `>50 ms`), `written_to_shown 16.69 ms` (`1` `>50 ms`, peak `78.7 ms`), `away_to_upload 147.02 ms`; second half (`42 s`, `1,848` frames) had `0` frames `>= 45 ms` (`max 44.8 ms`, worst 1 s `34.6 fps`). Clean `2560×1440` `screenshot.png`.
 - **Expectation vs. measured:** Matched expectation — zero steady-state regression (`41.6` avg / `29.0` 1% low / `24.2` 0.1% low vs `40.1 / 28.8 / 21.8`; draw-normalized `4–6k / 6–8k / 8–10k` flat within `0.4 fps`). The single `69.6 ms` frame at `02:44:36–37` coincided with a one-time uncached mesh PSO compile (`9aff566ca0fa7c98` / `ade80bd3184e52df`) and a 10-source decoration bake burst (`frame=21214..21224`), unrelated to `image_fence` or RADV image wait. Live existing-save-load check remains for manual play confirmation.
+
+---
+
+## Performance Optimizations Continued (`feat/performance-optimizations-continued`, 2026-12-08)
+
+- **Reference baseline (`f31bd1a` / `20261208-034239-nort-buildwatch`, 2-min BuildWatch 1440p FSR 4 Quality `downtown`, RT off):** `41.6 FPS` avg (`24.38 ms` mean / `23.5 ms` median), `29.0 FPS` 1% low (`p99 = 34.4 ms`), `24.2 FPS` 0.1% low, `longest = 69.6 ms` (`>50 ms: 1`), `gpu_wait = 10.08 ms`, `prep = 3.91 ms`, `copy = 0.82 ms`, `6,512` draws/f (`4–6k / 6–8k / 8–10k = 43.7 / 40.5 / 36.3 fps`; prior `56f83d7` `20261208-013221`: `40.1 / 28.8`, `6,778` draws/f, `43.9 / 40.4 / 36.7 fps`).
+- **Targets:** `>= 46.6 FPS` avg (`+5.0 FPS`) and `>= 32.0 FPS` 1% low (`+3.0 FPS`) on `main` (RX 7900 XT, BuildWatch 1440p `downtown`, RT off, confirmed on both 2-min and 6-min runs with visual regression checks every 5 stages and retrospectives every 15 stages).
+
+### Offline GFX11 ACO ISA Diagnosis (`isa_probe.exe` on 19 Real Shaders from `known-shaders.bin`)
+- Probed 19 real title shader containers (MS/PS/CS/VS) extracted from `local/cache/pipelines/known-shaders.bin` using `isa_probe.exe` (`VICTORY_RECORD_PLACES=1 VICTORY_RECORD_RANGES=1 VICTORY_EARLY_DEPTH=1`, `RADV_DEBUG=shaderstats` / `asm,mesh,ps`).
+- **Primary finding — shaders are severely SALU / SMEM latency-bound** (explaining why RX 7900 XT is `99.8%` GPU-busy at only ~68% TDP):
+  - `ms_797816f4d7b5d9b7`: `VALU 119`, **`SALU 385`**, `VMEM 4`, **`SMEM 43` (21 SMEM clauses)**, `Latency 2,871`.
+  - `ms_b1a6d299fd26d0e6`: `VALU 242`, **`SALU 642`**, `VMEM 4`, **`SMEM 58` (33 SMEM clauses)**, `Latency 3,905`.
+  - `ms_9aff566ca0fa7c98`: `VALU 2,200`, **`SALU 3,498`**, `VMEM 79`, **`SMEM 496` (216 SMEM clauses)**, **`Spilled SGPRs: 58`**, `Latency 21,643`.
+  - `ps_e06396004d18c51b`: `VALU 184`, **`SALU 521`**, `VMEM 7`, **`SMEM 93` (39 SMEM clauses)**, `Latency 4,161`.
+  - `ps_ade80bd3184e52df`: `VALU 423`, **`SALU 952`**, `VMEM 10`, **`SMEM 126` (63 SMEM clauses)**, `Latency 7,379`.
+- **Three major shader/GPU levers identified directly in ISA:**
+  1. **`VICTORY_SHADER_OPT` `WIDE` (`bit 64`, `319 -> 383`):** Per-dword bounds checks from `VICTORY_RECORD_RANGES=1` (`lower.rs::at`) defeat NIR load vectorization. Offline `isa_probe` with `OPT=383` cut SMEM loads `-15%` to `-38%` across tested shaders (`43 -> 29`, `496 -> 348` with SGPR spills `58 -> 54`, `93 -> 58`, `126 -> 107`).
+  2. **Pre-resolved records in `heap_copy`:** Every texture lookup currently chases `heap_copy` → 2× `PLACES` table probes → host descriptor with dependent `s_waitcnt lgkmcnt(0)` stalls (~25 SALU), and every buffer record lookup executes ~45 SALU (`record_carried`). `records::round` already resolves and refcounts `slot` into `heap.named[index]` and copies every marked record into `heap_copy`.
+  3. **Mesh shader runtime `SetMeshOutputCounts` (`GS_ALLOC_REQ`) + `SV_CullPrimitive`:** `ms_797816f4d7b5d9b7` ISA confirmed hardcoded `s_sendmsg(gs_alloc_req)` = `0x80080` (`128` verts / `128` prims) and degenerate `(0,0,0)` triangles without GFX11's hardware null-primitive bit, even though the console shader computes workgroup-uniform runtime `(vertex_count, prim_count)`.
+
+### Stage 1 (Reverted — `docs/tried/perf-cont-stage1-ctxroll-prelude-split.patch`)
+- **What was tried (zero-rewarm):** RADV context-reg dedup + pure-RAR image barrier skip (`patches/mesa.patch`), vkd3d viewport/scissor dedup (`patches/vkd3d.patch`), `draw.rs` dynamic state dedup, and splitting `HostList::prelude` renderable vs. non-renderable transitions (`host.rs`).
+- **Offline verification:** Clean builds (`0` warnings); `victory-gpu` 431 passed / 5 failed (subset of exact 6 known); `um::tests::pages_move_between_ram_and_card_with_their_bytes --ignored` passed (`24.01 s`).
+- **Expected vs. measured (`20261208-045552-nort-buildwatch`, `play-bench-nort-buildwatch-stage1.log`, `samples-20261208-045553.csv`):** Expected `+0.3–1.0 FPS` `[inference]`; actually **regressed** to `39.3 FPS` avg / `24.2 FPS` 1% low / `17.9 FPS` 0.1% low / `longest 83.5 ms` (`>50 ms: 7`), draw-normalized `4–6k / 6–8k / 8–10k = 43.4 / 39.0 / 34.2 fps` (vs. `43.7 / 40.5 / 36.3` baseline).
+- **Verdict:** Archived to `docs/tried/perf-cont-stage1-ctxroll-prelude-split.patch` and cleanly reverted (Mesa & vkd3d rebuilt to `f31bd1a`). Lesson: do not split `HostList::prelude` into multiple `ResourceBarrier` calls; RADV already tracks hot GFX11 context regs via `gfx11_opt_set_context_reg`.
+
+### Stage 2 (Reverted — `docs/tried/perf-cont-stage2-joint-copy-barriers.patch`)
+- **What was tried (zero-rewarm):** Narrowing `record_joint` post-barrier stages/accesses (`host.rs`) and routing buffer-only `COPY`/`CLEAR_UAV` barriers to named buffer-scoped Enhanced Barriers (`waits.rs`, `list.rs`) instead of legacy `ResourceBarrier(UAV(NULL))`.
+- **Offline verification:** Clean builds (`0` warnings); `victory-gpu` 431 passed / 5 failed (subset of exact 6 known; all new `waits` tests passed).
+- **Expected vs. measured (`20261208-050647-nort-buildwatch`, `play-bench-nort-buildwatch-stage2.log`, `samples-20261208-050649.csv`, exact 90 s window `04:08:25..04:09:51`):**
+  - Telemetry moved as intended (`unnamed` dropped `25/f -> 1–4/f`, `buf-only` rose `431 -> 488–494/f`, `skipped` rose `45–52 -> 65–94/f`).
+  - Performance **regressed**: `39.1 FPS` avg / `26.7 FPS` 1% low / `18.8 FPS` 0.1% low / `p99 37.5 ms` / `longest 58.4 ms` (`>50 ms: 6`, `0 >= 60 ms`), `7,290` draws/f (AFK camera orbited into denser downtown/interior view, `10–12k` + `12–14k` windows at end), and draw-normalized buckets were slower across the board: `4–6k / 6–8k / 8–10k = 42.8 / 39.6 / 35.6 fps` (vs. `43.7 / 40.5 / 36.3` baseline and `43.9 / 40.4 / 36.7` in `013221`), with `gpu_wait_ms` `+1.04 ms` higher at matched draws (`12.85 ms` at `7,692` draws vs. `11.81 ms` at `7,649` draws).
+- **Root cause:** Emitting `D3D12_BARRIER_ACCESS_COPY_DEST` (`VK_ACCESS_2_TRANSFER_WRITE_BIT`) via Enhanced Barriers triggers heavier RADV transfer-write flushes than legacy `UAV(NULL)` barriers, confirming the existing comment in `waits.rs` (`COPY`/`CLEAR_UAV` must stay `UNNAMED`). (Also noted: lower `power_w` `~171–177 W` vs. `~213 W` in Stages 1–2 matched idle board power dropping `75 W -> 13 W` with `sclk` unchanged at `2,746–2,755 MHz`.)
+- **Verdict:** Archived to `docs/tried/perf-cont-stage2-joint-copy-barriers.patch` and cleanly reverted.
