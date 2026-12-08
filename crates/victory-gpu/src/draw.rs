@@ -3291,7 +3291,7 @@ impl State {
                 let off = k as usize * 32;
                 // SAFETY: `k < n`, both `table + off` and `to + off` are valid
                 // 32-byte slots and do not overlap.
-                unsafe { crate::records::copy_slots(table as usize + off, to + off, 32) };
+                unsafe { crate::records::copy_resolved_slots(table as usize + off, to + off, 32) };
             }
         }
         Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)
@@ -3301,9 +3301,9 @@ impl State {
         let bytes = n as usize * 32;
         let to = crate::records::aside(bytes)?;
         // SAFETY: `bytes` is a multiple of 32 and `aside` never overlaps `table`.
-        unsafe { crate::records::copy_slots(table as usize, to, bytes) };
+        unsafe { crate::records::copy_resolved_slots(table as usize, to, bytes) };
         for &k in uncovered {
-            let record = (to + k as usize * 32) as *mut [u32; 4];
+            let record = (to + k as usize * 32) as *mut [u32; 8];
             let moved = crate::records::place(table + u64::from(k) * 32).and_then(|(from, len)| {
                 let len = if len < 1 << 14 {
                     len
@@ -3312,15 +3312,24 @@ impl State {
                 };
                 let copy = crate::records::copy_aside(list, from, len)?;
                 crate::descriptor::constant_record(copy, len as u32)
+                    .map(|words| (words, copy, len as u32))
             });
             let words = match moved {
-                Some([first, second]) => [
-                    crate::descriptor::VIEW_TAG,
-                    first,
-                    second,
-                    crate::records::BUFFER,
-                ],
-                None => [0; 4],
+                Some(([first, second], copy, len)) => {
+                    let (tail, high) =
+                        victory_shader::emit::record_range_words(first, second, copy, len);
+                    [
+                        crate::descriptor::VIEW_TAG,
+                        first,
+                        second,
+                        crate::records::BUFFER | high,
+                        tail[0],
+                        tail[1],
+                        tail[2],
+                        tail[3],
+                    ]
+                }
+                None => [0; 8],
             };
             unsafe { record.write(words) };
         }

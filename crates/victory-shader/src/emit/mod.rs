@@ -1400,8 +1400,8 @@ mod tests {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(
             usual,
-            63 | super::bitcode::opt::FIXED,
-            "the default passes include FIXED and omit WIDE and DOM_LOADS"
+            63 | super::bitcode::opt::WIDE | super::bitcode::opt::FIXED,
+            "the default passes include WIDE and FIXED and omit DOM_LOADS"
         );
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
@@ -1409,7 +1409,7 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
         assert_eq!(
-            parse_shader_opt(Some("447")),
+            parse_shader_opt(Some("511")),
             usual | super::bitcode::opt::DOM_LOADS
         );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);

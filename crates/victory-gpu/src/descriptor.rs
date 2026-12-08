@@ -1881,14 +1881,16 @@ mod tests {
             const { std::cell::Cell::new(None) };
     }
 
-    /// With `VICTORY_RECORD_RANGES` a buffer view's record carries the range a
-    /// program finds for it in the host's table, and its key, where the places
-    /// of the key were; a whole copy keeps them. Constant buffer views (named
-    /// whole) and records made with it off carry the places as before.
+    /// With `VICTORY_RECORD_RANGES` every buffer view's record (including
+    /// constant buffer views) carries its pre-decoded mirror chunk/base/len and
+    /// key check in words 4..7; a whole copy keeps them. Records made with it
+    /// off carry the places as before.
     #[cfg(windows)]
     #[test]
     fn buffer_records_carry_their_range_when_asked() {
-        use victory_shader::emit::{RECORD_RANGE_HIGH, RECORD_RANGE_MARK, record_place_offsets};
+        use victory_shader::emit::{
+            RECORD_RANGE_HIGH, record_place_offsets, record_range_words,
+        };
         let null = std::ptr::null();
         let slots = [0u64; 3 * 4];
         let at = |k: u64| slots.as_ptr() as u64 + 32 * k;
@@ -1915,18 +1917,13 @@ mod tests {
         CARRY_RANGES_HERE.set(None);
         let w = words(at(0));
         assert_eq!(view(at(0)), Some(View::Placed(false, resource, desc)));
-        assert_eq!(
-            w[4..],
-            [start as u32, 0x100, w[1], w[2] ^ RECORD_RANGE_MARK],
-            "{w:x?}"
-        );
-        assert_eq!(w[3] >> RECORD_RANGE_HIGH & 0xFF, (start >> 32) as u32);
+        let (expected_tail, expected_high) = record_range_words(w[1], w[2], start, 0x100);
+        assert_eq!(w[4..], expected_tail, "{w:x?}");
+        assert_eq!(w[3] >> RECORD_RANGE_HIGH & 0xFF, expected_high >> RECORD_RANGE_HIGH);
         let c = words(at(1));
-        assert_eq!(
-            c[4..6],
-            record_place_offsets(c[1], c[2]),
-            "a constant buffer view"
-        );
+        let (cbv_tail, cbv_high) = record_range_words(c[1], c[2], (1u64 << 32) | 0x1000, 256);
+        assert_eq!(c[4..], cbv_tail, "a constant buffer view carries its pre-decoded range");
+        assert_eq!(c[3] >> RECORD_RANGE_HIGH & 0xFF, cbv_high >> RECORD_RANGE_HIGH);
         let o = words(at(2));
         assert_eq!(o[..3], w[..3]);
         assert_eq!(

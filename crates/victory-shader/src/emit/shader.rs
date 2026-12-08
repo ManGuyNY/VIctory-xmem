@@ -222,16 +222,23 @@ pub const RECORD_RANGE_HIGH: u32 = 20;
 /// What the host writes into the record of key `(first, second)` of a view
 /// of `len` bytes from title address `start` on, when
 /// [`records_carry_ranges`] is on: words 4 to 7 (at [`RECORD_RANGE_AT`]) and
-/// the bits it ors into word 3. The words are the range the program would
-/// find in the host's table for the record: the start's low 32 bits and the
-/// length, then the key itself, by which a program tells them from what a
-/// record left there before holds (a title that copied only words 0 to 3, a
-/// console buffer descriptor's four dwords). A function of the key and its
-/// view alone, so every whole copy of the record stays right.
+/// the bits it ors into word 3. Words 4 to 7 carry the pre-decoded mirror
+/// chunk (`0..RECORDS_CHUNKS`), 31-bit byte offset within that chunk, byte
+/// length, and ownership check bits (`first & !63` in word 6 upper bits,
+/// `second ^ RECORD_RANGE_MARK` in word 7), so shaders resolve every buffer
+/// view (including constant buffers) branch-free without 64-bit address math.
 pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u32; 4], u32) {
+    let lo = start as u32;
+    let hi = (start >> 32) as u32;
+    let t = lo.wrapping_sub(RECORDS_SPACE);
+    let borrow = u32::from(lo < RECORDS_SPACE);
+    let hi_adj = (hi & 0xFF).wrapping_sub(borrow);
+    let chunk = ((hi_adj << 1) | (t >> 31)).min(RECORDS_CHUNKS - 1);
+    let base = t & 0x7FFF_FFFF;
+    let check = first & !(RECORDS_CHUNKS - 1);
     (
-        [start as u32, len, first, second ^ RECORD_RANGE_MARK],
-        ((start >> 32) as u32 & 0xFF) << RECORD_RANGE_HIGH,
+        [base, len, chunk | check, second ^ RECORD_RANGE_MARK],
+        (hi & 0xFF) << RECORD_RANGE_HIGH,
     )
 }
 

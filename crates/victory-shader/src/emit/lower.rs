@@ -12909,8 +12909,14 @@ impl<'a> Lower<'a> {
     /// record that names no view or carries no range of its own (words 4 to
     /// 7 of another record) gives no bytes. Branch-free, and no load waits
     /// for another but the record's.
+    /// Pre-decoded `[base, len, chunk]` of the buffer view of the record at
+    /// `locator` (`records_carry_ranges()`): reads words 0..7 in one 32-byte
+    /// cache line (`record_load` + `raw_words` at +16, fused by ACO into a
+    /// single claused `s_buffer_load_dwordx8`), verifies `RECORD_TAG` and the
+    /// ownership bits in words 6..7 (`record_range_words`), and returns
+    /// `[base, len, chunk]` branch-free with zero 64-bit address or CBV decode.
     fn record_carried(&mut self, locator: V) -> [V; 3] {
-        use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_TAG};
+        use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_MARK, RECORD_TAG, RECORDS_CHUNKS};
         let key = (self.cur, locator);
         if let Some(&range) = self.record_carried.get(&key) {
             return range;
@@ -12919,54 +12925,32 @@ impl<'a> Lower<'a> {
         {
             self.record_ranges_carried += 1;
         }
-        let [tag, first, second, word] = self.record_load(locator);
+        let [tag, first, second, _] = self.record_load(locator);
         let h = self.records_handle();
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let at = k(self, RECORD_RANGE_AT);
         let from = self.record_at(locator);
         let at = self.s.m.bin(c, Bin::Add, from, at);
-        let [start, carried_len, held_first, held_second] = self.raw_words(h, at);
-        // A constant buffer view (kind 1): the address and the size code
-        // its record names (`constant_words` on the host).
-        let (k30, k15, k8, low15, low14, small, zero) = (
-            k(self, 30),
-            k(self, 15),
-            k(self, 8),
-            k(self, 0x7FFF),
-            k(self, 0x3FFF),
-            k(self, 0x4000),
+        let [base, carried_len, chunk_word, held_second] = self.raw_words(h, at);
+        let (expected, mark, chunk_mask, check_mask, zero) = (
+            k(self, RECORD_TAG),
+            k(self, RECORD_RANGE_MARK),
+            k(self, RECORDS_CHUNKS - 1),
+            k(self, !(RECORDS_CHUNKS - 1)),
             k(self, 0),
         );
-        let kind = self.s.m.bin(c, Bin::LShr, second, k30);
-        let one = k(self, 1);
-        let constant = self.s.m.cmp(c, pred::EQ, kind, one);
-        let code = self.s.m.bin(c, Bin::LShr, second, k15);
-        let code = self.s.m.bin(c, Bin::And, code, low15);
-        let plain = self.s.m.cmp(c, pred::IULT, code, small);
-        let units = self.s.m.bin(c, Bin::And, code, low14);
-        let wide = self.s.m.bin(c, Bin::Shl, units, k8);
-        let constant_len = self.s.m.select(c, plain, code, wide);
-        // Any other: the range carried in words 4 to 7, if they are this
-        // record's (its key, the second half marked).
-        let mark = k(self, RECORD_RANGE_MARK);
-        let a = self.s.m.bin(c, Bin::Xor, held_first, first);
-        let b = self.s.m.bin(c, Bin::Xor, held_second, second);
-        let b = self.s.m.bin(c, Bin::Xor, b, mark);
-        let ab = self.s.m.bin(c, Bin::Or, a, b);
-        let own = self.s.m.cmp(c, pred::EQ, ab, zero);
-        let high = k(self, RECORD_RANGE_HIGH);
-        let carried_hi = self.s.m.bin(c, Bin::LShr, word, high);
-        // (`address_view` takes bits 32 to 39 of `hi`.)
-        let lo = self.s.m.select(c, constant, first, start);
-        let hi = self.s.m.select(c, constant, second, carried_hi);
-        let len = self.s.m.select(c, constant, constant_len, carried_len);
-        let named = self.s.m.bin(c, Bin::Or, constant, own);
-        let expected = k(self, RECORD_TAG);
-        let tagged = self.s.m.cmp(c, pred::EQ, tag, expected);
-        let valid = self.s.m.bin(c, Bin::And, tagged, named);
-        let len = self.s.m.select(c, valid, len, zero);
-        let range = [lo, hi, len];
+        let tag_diff = self.s.m.bin(c, Bin::Xor, tag, expected);
+        let w6_xor = self.s.m.bin(c, Bin::Xor, chunk_word, first);
+        let w6_diff = self.s.m.bin(c, Bin::And, w6_xor, check_mask);
+        let w7_xor = self.s.m.bin(c, Bin::Xor, held_second, second);
+        let w7_diff = self.s.m.bin(c, Bin::Xor, w7_xor, mark);
+        let bad = self.s.m.bin(c, Bin::Or, tag_diff, w6_diff);
+        let bad = self.s.m.bin(c, Bin::Or, bad, w7_diff);
+        let valid = self.s.m.cmp(c, pred::EQ, bad, zero);
+        let len = self.s.m.select(c, valid, carried_len, zero);
+        let chunk = self.s.m.bin(c, Bin::And, chunk_word, chunk_mask);
+        let range = [base, len, chunk];
         self.record_carried.insert(key, range);
         range
     }
@@ -12989,21 +12973,33 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The heap slot the host gave the view of the record at `locator`: the
-    /// one the table of the views' slots holds for its key at one of the
-    /// key's two places. With `carried`, the places are read from the record
-    /// ([`super::shader::records_carry_places`]), else hashed from the key.
+    /// The heap slot the host gave the view of the record at `locator`: when
+    /// `records_copy()` is on, `records::round` / `init_heap_copy` / `beside`
+    /// maintain the live refcounted canonical slot directly in `word3 & RECORD_SLOTS`
+    /// so texture and typed-buffer lookups skip `carried_places` and both `PLACES`
+    /// table loads completely (branch-free, 3 SALU, full SMEM clausing). When
+    /// `records_copy()` is off (`VICTORY_RECORDS_COPY=0` or unit tests), falls
+    /// back to the two `PLACES` slots.
     fn record_slot(&mut self, locator: V, carried: bool) -> V {
         use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
         let key = (self.cur, locator);
         if let Some(&slot) = self.record_slots.get(&key) {
             return slot;
         }
-        let [tag, first, second, _] = self.record_load(locator);
-        let places = self.records_places_handle();
+        let [tag, first, second, word3] = self.record_load(locator);
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let zero = k(self, 0);
+        let slots = k(self, RECORD_SLOTS);
+        let expected = k(self, RECORD_TAG);
+        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+        if super::shader::records_copy() {
+            let raw = self.s.m.bin(c, Bin::And, word3, slots);
+            let slot = self.s.m.select(c, valid, raw, zero);
+            self.record_slots.insert(key, slot);
+            return slot;
+        }
+        let places = self.records_places_handle();
         let ats = if carried {
             #[cfg(test)]
             {
@@ -13050,10 +13046,7 @@ impl<'a> Lower<'a> {
             let found = self.s.m.select(c, same, found, zero);
             slot = self.s.m.bin(c, Bin::Or, slot, found);
         }
-        let slots = k(self, RECORD_SLOTS);
         let slot = self.s.m.bin(c, Bin::And, slot, slots);
-        let expected = k(self, RECORD_TAG);
-        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
         let slot = self.s.m.select(c, valid, slot, zero);
         self.record_slots.insert(key, slot);
         slot
@@ -13098,8 +13091,21 @@ impl<'a> Lower<'a> {
     fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
         match props.0 & 0xFF {
             11 if super::shader::records_carry_ranges() => {
-                let [lo, hi, len] = self.record_carried(locator);
-                Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
+                use super::shader::RECORDS_CHUNKS;
+                let [base, len, chunk] = self.record_carried(locator);
+                let access = props.0 & 0xF000;
+                let written = access & 0x1000 != 0;
+                let c = self.cur;
+                let first = self
+                    .s
+                    .m
+                    .i32(super::shader::records() + if written { RECORDS_CHUNKS } else { 0 });
+                let slot = self.s.m.bin(c, Bin::Add, chunk, first);
+                let h =
+                    self.s
+                        .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
+                self.based.insert(h, (base, Some(len)));
+                Ok(h)
             }
             11 => {
                 let [lo, hi, len, _] = self.record_range(locator);
@@ -18306,6 +18312,12 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            if raw.is_some() && count > 1 && Self::wide_loads() {
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -21597,7 +21609,8 @@ mod tests {
     #[test]
     fn record_range_words_hold_the_range_and_the_key() {
         use super::super::shader::{
-            RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, record_range_words,
+            RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORDS_CHUNKS,
+            RECORDS_SPACE, record_range_words,
         };
         assert_eq!(RECORD_RANGE_AT, 16);
         for (first, second, start, len) in [
@@ -21607,7 +21620,15 @@ mod tests {
             (u32::MAX, u32::MAX, u64::MAX, 1),
         ] {
             let (tail, high) = record_range_words(first, second, start, len);
-            assert_eq!(tail, [start as u32, len, first, second ^ RECORD_RANGE_MARK]);
+            let lo = start as u32;
+            let hi = (start >> 32) as u32;
+            let t = lo.wrapping_sub(RECORDS_SPACE);
+            let borrow = u32::from(lo < RECORDS_SPACE);
+            let hi_adj = (hi & 0xFF).wrapping_sub(borrow);
+            let chunk = ((hi_adj << 1) | (t >> 31)).min(RECORDS_CHUNKS - 1);
+            let base = t & 0x7FFF_FFFF;
+            let check = first & !(RECORDS_CHUNKS - 1);
+            assert_eq!(tail, [base, len, chunk | check, second ^ RECORD_RANGE_MARK]);
             assert_eq!(high >> RECORD_RANGE_HIGH, (start >> 32) as u32 & 0xFF);
             assert_eq!(high & RECORD_SLOTS, 0, "clear of the slot hint");
             assert_eq!(high >> 30, 0, "clear of the flags");

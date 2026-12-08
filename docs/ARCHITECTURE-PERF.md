@@ -4804,3 +4804,32 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   1. **CPU write-combining regression (`+2.80 ms` in `preparing_ms`: `3.91 -> 6.71 ms`, `heaps' records` `1.1–1.6 ms -> 3.4–4.7 ms`, `Victory` CPU `54% -> 76%`):** Interleaving `told_at_words` atomic/mutex ops between individual 32-byte `_mm256_storeu_si256` writes to ReBAR VRAM flushed CPU write-combining buffers across `218,854` slots/frame.
   2. **GPU SMEM-clause shattering & I-cache bloat:** Putting an `if/else` shortcut branch around every individual descriptor lookup prevented ACO from clausing independent descriptor SMEM loads together (`ms_9aff566ca0fa7c98` `SMEM Clauses` doubled `216 -> 446`, `ms_797816f4d7b5d9b7` hot-path `s_waitcnt` rose `22 -> 25`, `ps_ade80bd3184e52df` `SMEM Clauses` rose `63 -> 97`), trading away MLP and enlarging shader code size.
 - **Verdict:** Archived to `docs/tried/perf-cont-stage3-branched-resolved-records.patch` and cleanly reverted; immediately followed by **Stage 4** eliminating both root causes (zero-branch pre-decoded buffer records written at view creation + zero-branch resolved texture slots + L1-buffered 64-slot ReBAR WC burst in `records::round`).
+
+### Stage 4 (Kept — Zero-Branch SALU/SMEM Shader Wave & L1-Buffered `records::round`)
+- **What changed (`FORK_TRANSLATOR_REVISION` `5 -> 7` [skipping Stage 3's on-disk `6`], full `shaders` + `warm`):**
+  1. **Enabled `WIDE` (`bit 64`, `OPT=383`) by default (`bitcode/opt.rs`, `lower.rs`):** Restored `raw_dwords` 4-wide loads across scalar SRVs and vector CBV loads (`lower.rs:18309`), overcoming per-dword bounds checks that otherwise prevented NIR load vectorization.
+  2. **Zero-branch pre-decoded buffer records (`shader.rs::record_range_words`, `records.rs::carried_range`, `draw.rs::beside`, `lower.rs::record_carried` + `record_handle`):** Every buffer view (including CBVs, raw/structured SRVs/UAVs, typed buffers, and acceleration structures) now carries pre-decoded `[base, len, chunk | (first & !63), second ^ RECORD_RANGE_MARK]` directly in words 4..7 at view-creation time. Shaders resolve any buffer record branch-free in 1× `s_buffer_load_dwordx8` + 11 SALU (down from ~48 SALU), preserving 100% ACO SMEM clausing and zero extra branches.
+  3. **Zero-branch direct texture/typed-buffer slot resolution (`lower.rs::record_slot`, `records.rs::round` + `heap_copy` + `copy_resolved_slots`, `draw.rs::beside`/`beside_uav`):** When `records_copy()` is active, `records::round()`, `heap_copy()` initial fill, and `beside`/`beside_uav` maintain the live refcounted canonical slot directly in `word3 & RECORD_SLOTS` via L1-buffered 64-slot sequential AVX bursts (eliminating Stage 3's ReBAR WC flush penalty and avoiding overlapping audit/dirty runs via `push_non_overlapping`), letting `record_slot` resolve textures/typed buffers branch-free in 3 SALU with **zero** `carried_places` or 32 MiB `PLACES` table SMEM loads.
+- **Offline verification (`0` warnings):**
+  - `isa_probe.exe` (`RADV_DEBUG=shaderstats,nocache`) across 5 real game shaders vs. `f31bd1a` baseline:
+    - `ms_797816f4d7b5d9b7`: SALU `385 -> 278` (`-28%`), SMEM `43 -> 27` (`-37%`), SMEM clauses `21 -> 17`, Latency `2,871 -> 2,307` (`-19.6%`).
+    - `ms_b1a6d299fd26d0e6`: SALU `642 -> 432` (`-33%`), SMEM `58 -> 44` (`-24%`), Latency `3,905 -> 3,459` (`-11.4%`).
+    - `ms_9aff566ca0fa7c98`: SALU `3,498 -> 2,470` (`-29%`), SMEM `496 -> 281` (`-43%`), SMEM clauses `216 -> 181`, Spilled SGPRs `58 -> 37` (`-36%`), Latency `21,643 -> 20,806`.
+    - `ps_e06396004d18c51b`: SALU `521 -> 346` (`-34%`), SMEM `93 -> 47` (`-49%`), SMEM clauses `39 -> 28`, Latency `4,161 -> 3,058` (`-26.5%`).
+    - `ps_ade80bd3184e52df`: SALU `952 -> 618` (`-35%`), SMEM `126 -> 90` (`-29%`), SMEM clauses `63 -> 52`, Latency `7,379 -> 5,299` (`-28.2%`).
+  - Tests: `victory-shader` **425/425 passed**, `victory-gpu` **431 passed / exact 6 known failed** (`buffer_records_carry_their_range_when_asked` + `push_non_overlapping_splits_audit_around_dirty_runs` passed), `um` card test **passed** (`23.94 s`).
+  - Cache warm: `./run.sh shaders` `25,694` shaders in `56 s` (`0` new failures); `./run.sh warm` `99,334 / 99,334` pipelines in `400 s` (`34%` faster than Stage 3, `0` bad/hung/refused).
+- **Measured 2-Min BuildWatch 1440p `downtown` Run (`20261208-062013-nort-buildwatch`, `play-bench-nort-buildwatch-stage4.log`, `samples-20261208-062014.csv`, exact 90 s window `05:21:54..05:23:24`):**
+
+| Metric (90 s measured, 1440p FSR 4 Quality, RT off) | Baseline `f31bd1a` (`034239`) | **Stage 4 (`062013`)** | Delta |
+|---|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `41.6 / 29.0 / 24.2` | **`43.9 / 28.7 / 17.5`** | **`+2.3` avg** / `-0.3` 1% low |
+| Bench `Lowest / Highest` (1 s FPS, frames) | `34.3 / 52.1` (`3,748`) | **`35.6 / 67.0` (`3,956`)** | **`+1.3 / +14.9` (`+208 f`)** |
+| `analyze.py` `mean / med / worst-10%` (FPS) | `41.5 / 40.5 / 35.7` | **`43.8 / 41.7 / 37.5`** | **`+2.3 / +1.2 / +1.8`** |
+| Clock-line `worst 1 s` (FPS / ms) | `33.9` (`29.52 ms`) | **`35.7` (`28.03 ms`)** | **`+1.8 FPS` (`-1.49 ms`)** |
+| `frame_ms / gpu_wait_ms / prep_ms / copy_ms` (ms) | `24.38 / 10.08 / 3.91 / 0.82` | **`23.30 / 9.10 / 4.06 / 0.75`** | **`-1.08 / -0.98 / +0.15 / -0.07`** |
+| `draws/f` & `2–4k / 4–6k / 6–8k / 8–10k` (FPS) | `6,512` (`52.0 / 43.7 / 40.5 / 37.4`) | **`6,802` (`59.4 / 45.9 / 42.1 / 38.2`)** | **`+7.4 / +2.2 / +1.6 / +0.8`** |
+| Peak `VRAM / RAM` (GB) & Errors / Faults | `15.1 / 4.7` (`0 / 0`) | **`15.1 / 4.7` (`0 / 0`)** | clean |
+
+- **Expectation vs. measured:** Matched average-FPS and draw-normalized expectations (`+2.3 FPS` raw even with `+290` more draws/f, `+1.6` to `+7.4 FPS` across every draw bucket, worst 1 s clock line `+1.8 FPS`, `preparing_ms` recovered from Stage 3's `6.71 ms` back to `4.06 ms`, spotless `screenshot.png`). 1% low (`28.7` vs `29.0`, `p99 34.8 ms`) was held back by 4 isolated `>50 ms` spikes (including an `81.9 ms` one-time uncached PSO compile at `05:22:20` and ~`1.7–2.6 ms` `heaps' records` CPU bursts).
+- **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Halfway to the `+5.0 FPS` average target; next up: **Stage 5 (Mesh Shader Runtime `SetMeshOutputCounts` + `SV_CullPrimitive` + Visual Regression Check #1)**!

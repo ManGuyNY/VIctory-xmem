@@ -44,4 +44,11 @@
 //! descriptor, `box32` 2-node tail bounds check, `[+Inf, 0, 0, 0]` hardware
 //! triangle-miss normalization (`card_result`), pre-encoded biased BVH64 base
 //! (`bvh64_base_words`), pointer-unit `card_pointer`, and absolute `card_contains`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 5;
+//! 6: (discarded local Stage 3 cache key; skipped to avoid colliding with
+//! on-disk Stage 3 pipelines).
+//! 7: Stage 4 zero-branch SALU/SMEM wave: enable `WIDE` (bit 64) by default (+ vector
+//! CBV `raw_dwords`), pre-decoded `[base, len, chunk | check, second ^ MARK]` buffer
+//! records written at view creation (11 SALU branch-free `record_carried`), and
+//! branch-free direct `word3 & RECORD_SLOTS` resolution in `record_slot` backed by
+//! L1-buffered `records::round` / `init_heap_copy` / `beside`.
+pub const FORK_TRANSLATOR_REVISION: u32 = 7;
