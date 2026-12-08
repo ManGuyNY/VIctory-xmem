@@ -12769,6 +12769,30 @@ impl<'a> Lower<'a> {
         let Some(&home) = self.idx.fixed_home.get(&(load, first)) else {
             return entry;
         };
+        let mut home = home;
+        // Lifted ray queries (`VICTORY_HW_RT=1`) omit `skipped_blocks` from
+        // the emitted DXIL CFG and jump directly from `header` to callbacks
+        // and `exit`: hoist any home inside or dominated by a skipped block
+        // up the dominator tree so the handle is never placed in an unlaid-out
+        // block (or inside a ray-query proceed loop).
+        if !self.rq.skipped_blocks.is_empty() {
+            let mut walk = home;
+            while walk != 0 && walk != usize::MAX {
+                if self.rq.skipped_blocks.contains(&walk) {
+                    home = self.idx.idom[walk];
+                    if home == walk || home == usize::MAX {
+                        return entry;
+                    }
+                    walk = home;
+                    continue;
+                }
+                let d = self.idx.idom[walk];
+                if d == walk {
+                    break;
+                }
+                walk = d;
+            }
+        }
         if home == 0
             || self.idx.rpo_idx[home] == usize::MAX
             || self.idx.rpo_idx[self.cur_ir] == usize::MAX
