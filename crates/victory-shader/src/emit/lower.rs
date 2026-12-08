@@ -6496,23 +6496,6 @@ impl<'a> Lower<'a> {
                 let t = self.binary(35, v, low);
                 return self.binary(36, t, high);
             }
-            // When at least two operands are provably finite (non-NaN), placing
-            // them as `(x, y)` lets `min(max(x, y), max(min(x, y), z))` return
-            // `min(x, y)` automatically if `z` is NaN — matching RDNA2 without
-            // NaN bit checks, and folding `min(max(lo, z), hi)` to `v_maxmin_f32`.
-            let f = [a, b, third].map(|x| self.s.m.bounded(x, 12).is_some());
-            let pair = match f {
-                [true, true, _] => Some((a, b, third)),
-                [true, false, true] => Some((a, third, b)),
-                [false, true, true] => Some((b, third, a)),
-                _ => None,
-            };
-            if let Some((x, y, z)) = pair {
-                let lo = self.binary(36, x, y);
-                let hi = self.binary(35, x, y);
-                let t = self.binary(35, lo, z);
-                return self.binary(36, hi, t);
-            }
         }
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
@@ -6616,16 +6599,26 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        // On RDNA, `Color32` + HDR clamp maps NaN -> +0.0 and clamps everything
-        // else (including ±Inf) to `[-65024.0, +65024.0]` while keeping `-0.0`
-        // intact: 3 VALU (`v_cmp_eq_f32` + `v_cndmask_b32` + `v_maxmin_f32`)
-        // with zero extra temporary VGPRs.
-        if clamp_hdr && host_rdna() & super::rdna::MAX_MIN != 0 {
+        // On RDNA, `Color32` + HDR clamp (bound `±65024.0`) and `Color16`
+        // (FP16 max finite `±65504.0`, where anything larger overflows FP16 to
+        // ±Inf anyway) map NaN -> +0.0 and clamp everything else (including
+        // ±Inf) while keeping `-0.0` intact: 3 VALU (`v_cmp_eq_f32` +
+        // `v_cndmask_b32` + `v_maxmin_f32`) with zero extra temporary VGPRs.
+        let rdna_cap = if clamp_hdr {
+            Some(65024.0f32)
+        } else if mode == NanGuard::Color16 {
+            Some(65504.0f32)
+        } else {
+            None
+        };
+        if let Some(cap) = rdna_cap
+            && host_rdna() & super::rdna::MAX_MIN != 0
+        {
             let ord = self.s.m.cmp(c, pred::OEQ, f, f);
             let zero = self.s.m.f32(0);
             let clean = self.s.m.select(c, ord, f, zero);
-            let lo = self.s.m.f32((-65024.0f32).to_bits());
-            let hi = self.s.m.f32(65024.0f32.to_bits());
+            let lo = self.s.m.f32((-cap).to_bits());
+            let hi = self.s.m.f32(cap.to_bits());
             let t = self.binary(35, clean, lo);
             return self.binary(36, t, hi);
         }

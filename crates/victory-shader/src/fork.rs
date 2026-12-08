@@ -80,4 +80,10 @@
 //! `HostHeap` (`TSHARP_BASE..TSHARP_TOTAL_SLOTS`, `+TSHARP_DELTA`) with
 //! entry-hoisted `umin(base >> 5, VSHARP_NULL)`, eliminating the
 //! `RECORDS_SELF -> heap_copy.word3 -> HostHeap[slot]` SMEM pointer chase.
-pub const FORK_TRANSLATOR_REVISION: u32 = 13;
+//! 14: Stage 17 pure-GPU shader/ISA cleanup: unsigned range analysis (`FACTS`
+//! upper bounds + `threads` + affine `c1*x ± c2*x` / 24-bit shift elision)
+//! removing provably in-bounds `VICTORY_LDS_BOUNDS` clamps so RADV coalesces
+//! `ds_write_b64/b96/b128`, 3-inst RDNA `nan_guard` on `Color16`, `Sqrt`
+//! `bounded()` propagation, and exact NaN-safe `med3` paired with RADV
+//! `nir_op_fmed3`/`imed3`/`umed3` (`v_med3_*`).
+pub const FORK_TRANSLATOR_REVISION: u32 = 14;

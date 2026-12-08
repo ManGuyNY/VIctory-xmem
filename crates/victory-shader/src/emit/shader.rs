@@ -965,6 +965,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.threads = self.threads;
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [

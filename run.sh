@@ -155,6 +155,16 @@ if [ "${VICTORY_HEAP_ROBUSTNESS:-0}" != 1 ]; then
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;
   esac
 fi
+# Skip RADV's sparse-residency-buffer null-PRT SMEM workaround (`s_bitset0_b32 14`
+# + 4-SGPR descriptor copies + broken SMEM clauses on every `s_buffer_load`):
+# Victory never creates `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` buffers (only
+# reserved tiled `VkImage`s).
+if [ "${VICTORY_SMEM_MITIGATION:-0}" != 1 ]; then
+  case ",${RADV_DEBUG:-}," in
+    *,nosmemmitigation,*) ;;
+    *) export RADV_DEBUG="${RADV_DEBUG:+$RADV_DEBUG,}nosmemmitigation" ;;
+  esac
+fi
 # Disable DCC compression on STORAGE images (GFX10-GFX11.5 / RDNA 2-3 only):
 # on tcc_rb_non_coherent GPUs (e.g. RX 7900 XT), DCC on STORAGE images makes
 # them pipe-misaligned (`!image_is_coherent`), forcing ~135 full L2 invalidates

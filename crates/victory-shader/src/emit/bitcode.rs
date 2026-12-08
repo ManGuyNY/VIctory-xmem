@@ -242,6 +242,9 @@ pub(crate) struct Module {
     /// Loads from immutable runtime tables (e.g. `records` metadata) that are
     /// pure for the whole run of the shader.
     pure_loads: std::collections::HashSet<u32>,
+    /// Thread-group dimensions `[x, y, z]` when known (CS/MS/AS), used by the
+    /// module optimiser to bound `threadIdInGroup` / `flattenedThreadIdInGroup`.
+    pub(crate) threads: Option<[u32; 3]>,
     /// Calls that carry `dx.precise` ([`Module::mark_precise`]), and the
     /// node they carry (`!{i32 1}`), made with the first.
     precise: std::collections::HashSet<u32>,

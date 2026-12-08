@@ -1,3 +1,62 @@
+diff --git a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
+index a55dad3..d6b1c8c 100644
+--- a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
++++ b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
+@@ -478,7 +478,10 @@ init_context(isel_context* ctx, nir_shader* shader)
+                case nir_op_byte_perm_amd:
+                case nir_op_alignbyte_amd:
+                case nir_op_f2f16_ru:
+-               case nir_op_f2f16_rd: type = RegType::vgpr; break;
++               case nir_op_f2f16_rd:
++               case nir_op_fmed3:
++               case nir_op_imed3:
++               case nir_op_umed3: type = RegType::vgpr; break;
+                case nir_op_fmul:
+                case nir_op_ffma:
+                case nir_op_fadd:
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
+index 5bda755..d1ae534 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
+@@ -2055,6 +2055,38 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+       }
+       break;
+    }
++   case nir_op_fmed3: {
++      if (dst.regClass() == v2b) {
++         emit_vop3a_instruction(ctx, instr, aco_opcode::v_med3_f16, dst,
++                                ctx->block->fp_mode.must_flush_denorms16_64, 3);
++      } else if (dst.regClass() == v1) {
++         emit_vop3a_instruction(ctx, instr, aco_opcode::v_med3_f32, dst,
++                                ctx->block->fp_mode.must_flush_denorms32, 3);
++      } else {
++         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
++      }
++      break;
++   }
++   case nir_op_imed3: {
++      if (dst.regClass() == v2b) {
++         emit_vop3a_instruction(ctx, instr, aco_opcode::v_med3_i16, dst, false, 3);
++      } else if (dst.regClass() == v1) {
++         emit_vop3a_instruction(ctx, instr, aco_opcode::v_med3_i32, dst, false, 3);
++      } else {
++         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
++      }
++      break;
++   }
++   case nir_op_umed3: {
++      if (dst.regClass() == v2b) {
++         emit_vop3a_instruction(ctx, instr, aco_opcode::v_med3_u16, dst, false, 3);
++      } else if (dst.regClass() == v1) {
++         emit_vop3a_instruction(ctx, instr, aco_opcode::v_med3_u32, dst, false, 3);
++      } else {
++         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
++      }
++      break;
++   }
+    case nir_op_sdot_4x8_iadd: {
+       if (ctx->options->gfx_level >= GFX11)
+          emit_idot_instruction(ctx, instr, aco_opcode::v_dot4_i32_iu8, dst, false, 0x3);
 diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
 index 163399e..bf66162 100644
 --- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
@@ -168,6 +227,18 @@ index 163399e..bf66162 100644
  
     if (desc_type == AC_DESC_IMAGE && state->has_image_load_dcc_bug && !tex && !write) {
        nir_def *rsrc6 = nir_channel(b, desc, 6);
+diff --git a/src/amd/vulkan/radv_buffer.c b/src/amd/vulkan/radv_buffer.c
+index 06dcc25..b253938 100644
+--- a/src/amd/vulkan/radv_buffer.c
++++ b/src/amd/vulkan/radv_buffer.c
+@@ -67,6 +67,7 @@ radv_create_buffer(struct radv_device *device, const VkBufferCreateInfo *pCreate
+       uint64_t replay_address = 0;
+ 
+       if (pdev->info.compiler_info.has_smem_with_null_prt_bug &&
++          !RADV_DEBUG(radv_physical_device_instance(pdev), NO_SMEM_MITIGATION) &&
+           (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
+           (buffer->vk.usage & (VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |
+                                VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT))) {
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
 index 6abb751..af53c47 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
@@ -1515,6 +1586,20 @@ index 5d2ebc6..d72156c 100644
  
     /* Inheritance info. */
     VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index da2a20c..50669ba 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -1244,7 +1244,8 @@ radv_device_init_compiler_info(struct radv_device *device)
+             .mitigate_smem_oob =
+                pdev->info.compiler_info.has_smem_oob_access_bug && !RADV_DEBUG(instance, NO_SMEM_MITIGATION),
+             .mitigate_smem_with_null_prt =
+-               pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev),
++               pdev->info.compiler_info.has_smem_with_null_prt_bug && radv_sparse_enabled(pdev) &&
++               !RADV_DEBUG(instance, NO_SMEM_MITIGATION),
+             .bvh8 = radv_use_bvh8(pdev),
+             .no_rt = RADV_DEBUG(instance, NO_RT),
+             .rt_cps = !!(instance->perftest_flags & RADV_PERFTEST_RT_CPS),
 diff --git a/src/amd/vulkan/radv_device_memory.c b/src/amd/vulkan/radv_device_memory.c
 index dcc1717..596c2b0 100644
 --- a/src/amd/vulkan/radv_device_memory.c
@@ -1609,13 +1694,317 @@ index dcc1717..596c2b0 100644
     if (mem->vk.host_ptr == NULL)
        device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
 diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
-index 7bc63a5..34b46b6 100644
+index 7bc63a5..2414485 100644
 --- a/src/amd/vulkan/radv_pipeline.c
 +++ b/src/amd/vulkan/radv_pipeline.c
-@@ -250,6 +250,48 @@ non_uniform_access_callback(const nir_src *src, void *_)
+@@ -11,6 +11,7 @@
+ #include "radv_pipeline.h"
+ #include "meta/radv_meta.h"
+ #include "nir/nir.h"
++#include "nir/nir_builder.h"
+ #include "nir/radv_nir.h"
+ #include "tools/radv_rmv.h"
+ #include "util/u_atomic.h"
+@@ -250,6 +251,344 @@ non_uniform_access_callback(const nir_src *src, void *_)
     return nir_chase_binding(*src).success ? 0x2 : 0x3;
  }
  
++static bool
++radv_scalar_pair_match(nir_scalar a0, nir_scalar a1, nir_scalar b0, nir_scalar b1)
++{
++   return (nir_scalar_equal(a0, b0) && nir_scalar_equal(a1, b1)) ||
++          (nir_scalar_equal(a0, b1) && nir_scalar_equal(a1, b0));
++}
++
++static bool
++radv_scalar_triple_match(const nir_scalar a[3], const nir_scalar b[3])
++{
++   bool used[3] = {false, false, false};
++   for (unsigned i = 0; i < 3; i++) {
++      bool found = false;
++      for (unsigned j = 0; j < 3; j++) {
++         if (!used[j] && nir_scalar_equal(a[i], b[j])) {
++            used[j] = true;
++            found = true;
++            break;
++         }
++      }
++      if (!found)
++         return false;
++   }
++   return true;
++}
++
++static bool
++radv_match_minmax_median(nir_scalar root, nir_op op_min, nir_op op_max, nir_scalar out[3])
++{
++   if (!nir_scalar_is_alu(root))
++      return false;
++   nir_alu_instr *alu = nir_def_as_alu(root.def);
++   nir_op op_outer = alu->op;
++   if (op_outer != op_min && op_outer != op_max)
++      return false;
++   nir_op op_inner = (op_outer == op_max) ? op_min : op_max;
++
++   nir_scalar s0 = nir_scalar_chase_alu_src(root, 0);
++   nir_scalar s1 = nir_scalar_chase_alu_src(root, 1);
++
++   for (unsigned side = 0; side < 2; side++) {
++      nir_scalar pair_sc = side == 0 ? s0 : s1;
++      nir_scalar nest_sc = side == 0 ? s1 : s0;
++      if (!nir_scalar_is_alu(pair_sc) || !nir_scalar_is_alu(nest_sc))
++         continue;
++      nir_alu_instr *pair_alu = nir_def_as_alu(pair_sc.def);
++      nir_alu_instr *nest_alu = nir_def_as_alu(nest_sc.def);
++      if (pair_alu->op != op_inner || nest_alu->op != op_inner)
++         continue;
++
++      nir_scalar a = nir_scalar_chase_alu_src(pair_sc, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(pair_sc, 1);
++
++      for (unsigned nside = 0; nside < 2; nside++) {
++         nir_scalar opp_sc = nir_scalar_chase_alu_src(nest_sc, nside);
++         nir_scalar c = nir_scalar_chase_alu_src(nest_sc, 1 - nside);
++         if (!nir_scalar_is_alu(opp_sc))
++            continue;
++         nir_alu_instr *opp_alu = nir_def_as_alu(opp_sc.def);
++         if (opp_alu->op != op_outer)
++            continue;
++         nir_scalar oa = nir_scalar_chase_alu_src(opp_sc, 0);
++         nir_scalar ob = nir_scalar_chase_alu_src(opp_sc, 1);
++         if (radv_scalar_pair_match(a, b, oa, ob)) {
++            out[0] = a;
++            out[1] = b;
++            out[2] = c;
++            return true;
++         }
++      }
++   }
++   return false;
++}
++
++static bool
++radv_match_fmin3(nir_scalar root, const nir_scalar target[3])
++{
++   if (!nir_scalar_is_alu(root))
++      return false;
++   nir_alu_instr *alu = nir_def_as_alu(root.def);
++   if (alu->op != nir_op_fmin)
++      return false;
++   nir_scalar s0 = nir_scalar_chase_alu_src(root, 0);
++   nir_scalar s1 = nir_scalar_chase_alu_src(root, 1);
++   for (unsigned side = 0; side < 2; side++) {
++      nir_scalar sub = side == 0 ? s0 : s1;
++      nir_scalar leaf = side == 0 ? s1 : s0;
++      if (!nir_scalar_is_alu(sub))
++         continue;
++      nir_alu_instr *sub_alu = nir_def_as_alu(sub.def);
++      if (sub_alu->op != nir_op_fmin)
++         continue;
++      nir_scalar leaves[3] = {
++         nir_scalar_chase_alu_src(sub, 0),
++         nir_scalar_chase_alu_src(sub, 1),
++         leaf,
++      };
++      if (radv_scalar_triple_match(leaves, target))
++         return true;
++   }
++   return false;
++}
++
++static bool
++radv_is_non_nan_f32_const(nir_scalar s)
++{
++   return nir_scalar_is_const(s) && (nir_scalar_as_uint(s) & 0x7fffffffu) <= 0x7f800000u;
++}
++
++static bool
++radv_peel_abs_f32(nir_scalar s, nir_scalar *out)
++{
++   if (nir_scalar_is_const(s)) {
++      if ((nir_scalar_as_uint(s) & 0x7fffffffu) > 0x7f800000u)
++         return false;
++      *out = s;
++      return true;
++   }
++   if (!nir_scalar_is_alu(s))
++      return false;
++   nir_alu_instr *alu = nir_def_as_alu(s.def);
++   if (alu->op == nir_op_fabs) {
++      *out = nir_scalar_chase_alu_src(s, 0);
++      return true;
++   }
++   if (alu->op == nir_op_iand) {
++      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
++      if (nir_scalar_is_const(a) && nir_scalar_as_uint(a) == 0x7fffffffu) {
++         *out = b;
++         return true;
++      }
++      if (nir_scalar_is_const(b) && nir_scalar_as_uint(b) == 0x7fffffffu) {
++         *out = a;
++         return true;
++      }
++   }
++   return false;
++}
++
++static bool
++radv_collect_umax_abs_f32(nir_scalar s, nir_scalar vars[4], unsigned *count, unsigned depth)
++{
++   if (depth > 4)
++      return false;
++   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_umax) {
++      return radv_collect_umax_abs_f32(nir_scalar_chase_alu_src(s, 0), vars, count, depth + 1) &&
++             radv_collect_umax_abs_f32(nir_scalar_chase_alu_src(s, 1), vars, count, depth + 1);
++   }
++   nir_scalar v;
++   if (!radv_peel_abs_f32(s, &v) || *count >= 4)
++      return false;
++   vars[(*count)++] = v;
++   return true;
++}
++
++static bool
++radv_collect_nan_check_f32(nir_scalar cond, bool inverted, nir_scalar vars[4], unsigned *count, unsigned depth)
++{
++   if (depth > 6 || !nir_scalar_is_alu(cond))
++      return false;
++   nir_op op = nir_scalar_alu_op(cond);
++   if (op == nir_op_inot)
++      return radv_collect_nan_check_f32(nir_scalar_chase_alu_src(cond, 0), !inverted, vars, count, depth + 1);
++
++   if ((!inverted && op == nir_op_ior) || (inverted && op == nir_op_iand)) {
++      return radv_collect_nan_check_f32(nir_scalar_chase_alu_src(cond, 0), inverted, vars, count, depth + 1) &&
++             radv_collect_nan_check_f32(nir_scalar_chase_alu_src(cond, 1), inverted, vars, count, depth + 1);
++   }
++
++   nir_scalar s0 = nir_scalar_chase_alu_src(cond, 0);
++   nir_scalar s1 = nir_scalar_chase_alu_src(cond, 1);
++
++   if (!inverted) {
++      if (op == nir_op_ult && nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0x7f800000u)
++         return radv_collect_umax_abs_f32(s1, vars, count, 0);
++      if (op == nir_op_uge && nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0x7f800001u)
++         return radv_collect_umax_abs_f32(s0, vars, count, 0);
++      if (op == nir_op_fneu && nir_scalar_equal(s0, s1) && *count < 4) {
++         vars[(*count)++] = s0;
++         return true;
++      }
++   } else {
++      if (op == nir_op_uge && nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0x7f800000u)
++         return radv_collect_umax_abs_f32(s1, vars, count, 0);
++      if (op == nir_op_ult && nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0x7f800001u)
++         return radv_collect_umax_abs_f32(s0, vars, count, 0);
++      if (op == nir_op_feq && nir_scalar_equal(s0, s1) && *count < 4) {
++         vars[(*count)++] = s0;
++         return true;
++      }
++   }
++   return false;
++}
++
++static bool
++radv_nan_check_covers_triple(nir_scalar cond, bool inverted, const nir_scalar target[3])
++{
++   nir_scalar vars[4];
++   unsigned count = 0;
++   if (!radv_collect_nan_check_f32(cond, inverted, vars, &count, 0) || count == 0)
++      return false;
++
++   /* Every checked operand must be one of target[0..3] (or a non-NaN constant). */
++   for (unsigned i = 0; i < count; i++) {
++      if (radv_is_non_nan_f32_const(vars[i]))
++         continue;
++      if (!nir_scalar_equal(vars[i], target[0]) && !nir_scalar_equal(vars[i], target[1]) &&
++          !nir_scalar_equal(vars[i], target[2]))
++         return false;
++   }
++
++   /* Every non-constant (or NaN) operand in target[0..3] must be covered. */
++   for (unsigned j = 0; j < 3; j++) {
++      if (radv_is_non_nan_f32_const(target[j]))
++         continue;
++      bool covered = false;
++      for (unsigned i = 0; i < count; i++) {
++         if (nir_scalar_equal(vars[i], target[j])) {
++            covered = true;
++            break;
++         }
++      }
++      if (!covered)
++         return false;
++   }
++   return true;
++}
++
++static bool
++radv_opt_med3_alu(nir_builder *b, nir_alu_instr *alu, void *data)
++{
++   enum amd_gfx_level gfx_level = *(const enum amd_gfx_level *)data;
++   if (alu->def.num_components != 1)
++      return false;
++
++   unsigned bit_size = alu->def.bit_size;
++   if (alu->op == nir_op_bcsel && bit_size == 32) {
++      nir_scalar root = nir_get_scalar(&alu->def, 0);
++      nir_scalar cond = nir_scalar_chase_alu_src(root, 0);
++      nir_scalar t_val = nir_scalar_chase_alu_src(root, 1);
++      nir_scalar f_val = nir_scalar_chase_alu_src(root, 2);
++
++      for (unsigned pol = 0; pol < 2; pol++) {
++         bool inverted = (pol == 1);
++         nir_scalar least = inverted ? f_val : t_val;
++         nir_scalar median = inverted ? t_val : f_val;
++         nir_scalar args[3];
++         if (!radv_match_minmax_median(median, nir_op_fmin, nir_op_fmax, args))
++            continue;
++         if (!radv_match_fmin3(least, args))
++            continue;
++         if (!radv_nan_check_covers_triple(cond, inverted, args))
++            continue;
++
++         b->cursor = nir_before_instr(&alu->instr);
++         b->fp_math_ctrl = nir_def_as_alu(median.def)->fp_math_ctrl;
++         nir_def *med =
++            nir_fmed3(b, nir_mov_scalar(b, args[0]), nir_mov_scalar(b, args[1]), nir_mov_scalar(b, args[2]));
++         nir_def_replace(&alu->def, med);
++         return true;
++      }
++      return false;
++   }
++
++   if (bit_size != 32 && !(bit_size == 16 && gfx_level >= GFX9))
++      return false;
++
++   if (alu->op == nir_op_imax || alu->op == nir_op_imin) {
++      nir_scalar args[3];
++      if (radv_match_minmax_median(nir_get_scalar(&alu->def, 0), nir_op_imin, nir_op_imax, args)) {
++         b->cursor = nir_before_instr(&alu->instr);
++         nir_def *med =
++            nir_imed3(b, nir_mov_scalar(b, args[0]), nir_mov_scalar(b, args[1]), nir_mov_scalar(b, args[2]));
++         nir_def_replace(&alu->def, med);
++         return true;
++      }
++   } else if (alu->op == nir_op_umax || alu->op == nir_op_umin) {
++      nir_scalar args[3];
++      if (radv_match_minmax_median(nir_get_scalar(&alu->def, 0), nir_op_umin, nir_op_umax, args)) {
++         b->cursor = nir_before_instr(&alu->instr);
++         nir_def *med =
++            nir_umed3(b, nir_mov_scalar(b, args[0]), nir_mov_scalar(b, args[1]), nir_mov_scalar(b, args[2]));
++         nir_def_replace(&alu->def, med);
++         return true;
++      }
++   }
++   return false;
++}
++
++static bool
++radv_nir_opt_med3(nir_shader *shader, enum amd_gfx_level gfx_level)
++{
++   return nir_shader_alu_pass(shader, radv_opt_med3_alu, nir_metadata_control_flow, &gfx_level);
++}
++
 +static bool
 +radv_licm_filter(nir_instr *instr, nir_loop *loop, bool block_dominates_exit)
 +{
@@ -1661,7 +2050,7 @@ index 7bc63a5..34b46b6 100644
  void
  radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                       struct radv_shader_stage *stage)
-@@ -382,7 +424,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+@@ -382,7 +721,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;
  
     if (!stage->key.optimisations_disabled) {
@@ -1670,6 +2059,39 @@ index 7bc63a5..34b46b6 100644
  
        if (stage->stage == MESA_SHADER_VERTEX) {
           /* Always load all VS inputs at the top to eliminate needless VMEM->s_wait->VMEM sequences.
+@@ -518,6 +857,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+ 
+       NIR_PASS(_, stage->nir, ac_nir_flag_smem_for_loads, gfx_level, use_llvm);
+       NIR_PASS(_, stage->nir, ac_nir_lower_mem_access_bit_sizes, gfx_level, use_llvm);
++      NIR_PASS(_, stage->nir, nir_opt_uub, &(nir_opt_uub_options){0});
+ 
+       nir_load_store_vectorize_options late_vectorize_opts = {
+          .modes =
+@@ -549,10 +889,24 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+ 
+    NIR_PASS(_, stage->nir, nir_opt_uub, &(nir_opt_uub_options){0});
+ 
++   if (!use_llvm && !stage->key.optimisations_disabled) {
++      bool med3 = false;
++      NIR_PASS(med3, stage->nir, radv_nir_opt_med3, gfx_level);
++      if (med3)
++         NIR_PASS(_, stage->nir, nir_opt_dce);
++   }
++
+    radv_optimize_nir_algebraic(
+       stage->nir, io_to_mem || lowered_ngg || stage->stage == MESA_SHADER_COMPUTE || stage->stage == MESA_SHADER_TASK,
+       gfx_level >= GFX8, gfx_level);
+ 
++   if (!use_llvm && !stage->key.optimisations_disabled) {
++      bool med3 = false;
++      NIR_PASS(med3, stage->nir, radv_nir_opt_med3, gfx_level);
++      if (med3)
++         NIR_PASS(_, stage->nir, nir_opt_dce);
++   }
++
+    if (stage->nir->info.cs.has_cooperative_matrix)
+       NIR_PASS(_, stage->nir, radv_nir_opt_cooperative_matrix, gfx_level);
+ 
 diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
 index e200bcb..74ca5e5 100644
 --- a/src/amd/vulkan/radv_radeon_winsys.h
@@ -5746,6 +6168,56 @@ index 4f018f1..4352e8b 100644
     case nir_intrinsic_load_ssbo:
        *modes = nir_var_mem_ssbo;
        *reads = true;
+diff --git a/src/compiler/nir/nir_normalize_sin_cos.c b/src/compiler/nir/nir_normalize_sin_cos.c
+index 8a928ef..ac21edb 100644
+--- a/src/compiler/nir/nir_normalize_sin_cos.c
++++ b/src/compiler/nir/nir_normalize_sin_cos.c
+@@ -16,7 +16,23 @@ normalize_sin_cos(struct nir_builder *b, nir_alu_instr *sincos, UNUSED void *_)
+    b->cursor = nir_before_instr(&sincos->instr);
+    b->fp_math_ctrl = sincos->fp_math_ctrl;
+ 
+-   nir_def *src = nir_fmul_imm(b, nir_ssa_for_alu_src(b, sincos, 0), 0.15915493667125702);
++   nir_def *arg = nir_ssa_for_alu_src(b, sincos, 0);
++   nir_def *src = NULL;
++   if (arg->bit_size == 32 && arg->num_components == 1 && nir_def_instr(arg)->type == nir_instr_type_alu) {
++      nir_alu_instr *mul = nir_def_as_alu(arg);
++      if (mul->op == nir_op_fmul) {
++         for (unsigned i = 0; i < 2; i++) {
++            nir_scalar sc = nir_scalar_chase_alu_src(nir_get_scalar(arg, 0), i);
++            if (nir_scalar_is_const(sc) && nir_scalar_as_uint(sc) == 0x40c90fdbu) {
++               nir_scalar other = nir_scalar_chase_alu_src(nir_get_scalar(arg, 0), 1 - i);
++               src = nir_mov_scalar(b, other);
++               break;
++            }
++         }
++      }
++   }
++   if (!src)
++      src = nir_fmul_imm(b, arg, 0.15915493667125702);
+    nir_def *replace = sincos->op == nir_op_fsin ? nir_fsin_normalized_2_pi(b, src) : nir_fcos_normalized_2_pi(b, src);
+    nir_def_replace(&sincos->def, replace);
+ 
+diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
+index b117d63..5b88b55 100644
+--- a/src/compiler/nir/nir_opcodes.py
++++ b/src/compiler/nir/nir_opcodes.py
+@@ -1253,6 +1253,16 @@ triop("iadd3", tint, _2src_commutative, "(uint64_t)src0 + (uint64_t)src1 + (uint
+ triop("imad", tint, _2src_commutative, "src0 * src1 + src2",
+       description = "Integer multiply-add")
+ 
++triop("fmed3", tfloat, "", """
++if (isnan(src0) || isnan(src1) || isnan(src2)) {
++   dst = util_min_num(util_min_num(src0, src1), src2);
++} else {
++   dst = util_max_num(util_min_num(src0, src1), util_min_num(util_max_num(src0, src1), src2));
++}
++""", valid_fp_math_ctrl = preserve_sz_inf_nan)
++triop("imed3", tint, "", "MAX2(MIN2(src0, src1), MIN2(MAX2(src0, src1), src2))")
++triop("umed3", tuint, "", "MAX2(MIN2(src0, src1), MIN2(MAX2(src0, src1), src2))")
++
+ csel_description = """
+ A vector conditional select instruction (like ?:, but operating per-
+ component on vectors). The condition is {} bool ({}).
 diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
 index fbb8d69..804260c 100644
 --- a/src/compiler/spirv/spirv_to_nir.c
