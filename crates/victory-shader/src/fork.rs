@@ -73,4 +73,7 @@
 //! bounded-skip + compact RDNA `nan_guard` (`OEQ` + `v_maxmin_f32`),
 //! 2-bounded RDNA `med3`, and zero-SALU `fixed_locator` `V#` handles backed
 //! by a 4,096-slot `VSHARP_NULL` guard zone.
-pub const FORK_TRANSLATOR_REVISION: u32 = 11;
+//! 12: Stage 9 branchless LDS bounds, `v_mbcnt` constant-mask collapse,
+//! RDNA `trig_turns`, `legacy_mul` NIR `fmulz` + `legacy_fmad` hardware FTZ
+//! + `Bitcast`-aware `bounded`/`finite_nonzero`, and bitmask `emit_indices`.
+pub const FORK_TRANSLATOR_REVISION: u32 = 12;

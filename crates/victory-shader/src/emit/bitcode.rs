@@ -246,6 +246,9 @@ pub(crate) struct Module {
     /// node they carry (`!{i32 1}`), made with the first.
     precise: std::collections::HashSet<u32>,
     precise_md: Option<Md>,
+    /// Binary float ops emitted with LLVM `fast` math flags ([`Module::mark_fast`])
+    /// so `dxil-spirv` omits `NoContraction` (enabling NIR `fmulz` and trig folds).
+    fast: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -435,6 +438,15 @@ impl Module {
             self.precise_md = Some(self.md_node(vec![Some(one)]));
         }
         self.precise.insert(i);
+    }
+
+    /// Marks binary float instruction `v` with LLVM `fast` math flags so
+    /// `dxil-spirv` does not attach `NoContraction` (preserving NIR `nsz` and
+    /// constant-factor cancellation).
+    pub(crate) fn mark_fast(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fast.insert(i);
+        }
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -1099,7 +1111,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if self.fast.contains(&i) {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 1]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

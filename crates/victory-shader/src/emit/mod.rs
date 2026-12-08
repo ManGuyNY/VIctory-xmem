@@ -303,7 +303,10 @@ pub(crate) mod rdna {
     pub(crate) const MED3: u32 = 4;
     /// `v_fract_f32`: the host's Frc as it is.
     pub(crate) const FRACT: u32 = 8;
-    pub(crate) const ALL: u32 = 15;
+    /// `v_sin_f32` / `v_cos_f32`: turns passed through fast `2*pi` scaling so
+    /// RADV cancels `2*pi * 1/(2*pi)` back to native `v_sin_f32` / `v_cos_f32`.
+    pub(crate) const TRIG: u32 = 16;
+    pub(crate) const ALL: u32 = 31;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for

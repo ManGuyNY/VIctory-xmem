@@ -2966,3 +2966,132 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+#[test]
+fn stage9_rdna_trig_legacy_fmad_legacy_mul_and_lds_sink_match_hardware() {
+    let f = f32::to_bits;
+    lower::TEST_RDNA.set(Some(super::rdna::ALL));
+    let sin_shader = build_valu_cs(&[vop1(0x035, 0, vgpr(1))]);
+    let cos_shader = build_valu_cs(&[vop1(0x036, 0, vgpr(1))]);
+    let mad_shader = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let mac_shader = build_valu_cs(&[vop2(0x06, 3, vgpr(1), 2), vop1(0x001, 0, vgpr(3))]);
+    let mul_shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    // Branchless VICTORY_LDS_BOUNDS sink: 512 bytes = 128 title dwords, sink at dword 128.
+    // v5 = 508 (last valid dword); LDS[508] = v3; LDS[v1] = v2; v0 = LDS[v4].
+    let mut lds_body = vec![vop1(0x001, 5, 255), 508];
+    lds_body.extend(ds(DS_WRITE_B32, 0, 5, 3));
+    lds_body.extend(ds(DS_WRITE_B32, 0, 1, 2));
+    lds_body.extend(ds(DS_READ_B32, 0, 4, 0));
+    let lds_sink_shader = build_cs(&lds_body, 1, 512);
+    lower::TEST_RDNA.set(None);
+
+    // 1. RDNA trig_turns (v_sin_f32 / v_cos_f32)
+    let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let sin_cases: &[(u32, Option<f32>, Option<u32>)] = &[
+        (0x0000_0000, Some(0.0), Some(0x0000_0000)),
+        (0x8000_0000, Some(-0.0), Some(0x8000_0000)),
+        (f(0.25), Some(1.0), None),
+        (f(0.5), Some(0.0), Some(0x0000_0000)),
+        (f(255.0), Some(0.0), Some(0x0000_0000)),
+        (f(255.5), Some(0.0), Some(0x0000_0000)),
+        (f(255.25), Some(1.0), None),
+        (f(10_000.125), Some(half_sqrt2), None),
+        (f(f32::INFINITY), None, None),
+        (f(f32::NEG_INFINITY), None, None),
+        (f(f32::NAN), None, None),
+    ];
+    let sin_in: Vec<[u32; 4]> = sin_cases.iter().map(|&(x, _, _)| [x, 0, 0, 0]).collect();
+    run_cases_on(&sin_shader, &sin_in, &[("hardware", false)], |b, i, inp, got| {
+        let (_, approx, exact) = sin_cases[i];
+        if let Some(w) = exact {
+            assert_eq!(got, w, "{b}: rdna v_sin_f32({:#010x}) = {got:#010x}, want {w:#010x}", inp[0]);
+        } else if let Some(w) = approx {
+            let gf = f32::from_bits(got);
+            assert!((gf - w).abs() < 1e-5, "{b}: rdna v_sin_f32({}) = {gf}, want {w}", f32::from_bits(inp[0]));
+        } else {
+            assert!(f32::from_bits(got).is_nan(), "{b}: rdna v_sin_f32({}) = {got:#010x}, want NaN", f32::from_bits(inp[0]));
+        }
+    });
+    let cos_cases: &[(u32, Option<f32>, Option<u32>)] = &[
+        (f(0.0), Some(1.0), None),
+        (f(0.25), Some(0.0), Some(0x0000_0000)),
+        (f(255.0), Some(1.0), None),
+        (f(255.25), Some(0.0), Some(0x0000_0000)),
+        (f(255.5), Some(-1.0), None),
+        (f(-255.5), Some(-1.0), None),
+        (f(10_000.125), Some(half_sqrt2), None),
+        (f(f32::INFINITY), None, None),
+        (f(f32::NAN), None, None),
+    ];
+    let cos_in: Vec<[u32; 4]> = cos_cases.iter().map(|&(x, _, _)| [x, 0, 0, 0]).collect();
+    run_cases_on(&cos_shader, &cos_in, &[("hardware", false)], |b, i, inp, got| {
+        let (_, approx, exact) = cos_cases[i];
+        if let Some(w) = exact {
+            assert_eq!(got, w, "{b}: rdna v_cos_f32({:#010x}) = {got:#010x}, want {w:#010x}", inp[0]);
+        } else if let Some(w) = approx {
+            let gf = f32::from_bits(got);
+            assert!((gf - w).abs() < 1e-5, "{b}: rdna v_cos_f32({}) = {gf}, want {w}", f32::from_bits(inp[0]));
+        } else {
+            assert!(f32::from_bits(got).is_nan(), "{b}: rdna v_cos_f32({}) = {got:#010x}, want NaN", f32::from_bits(inp[0]));
+        }
+    });
+
+    // 2. RDNA legacy_fmad (v_mad_legacy_f32 / v_mac_legacy_f32)
+    let mad_cases = [
+        [0x3f80_0001, 0x3f7f_fffe, 0xbf80_0000, 0],
+        [0x0000_0001, 0x3f80_0000, 0x0000_0000, 0],
+        [0x0000_0001, 0x7f80_0000, 0x3f80_0000, 0],
+        [0, 0x7f80_0000, 0x3f80_0000, 0],
+        [0, 0xbf80_0000, 0x8000_0000, 0],
+        [0, 0x3f80_0000, 0x0000_0001, 0],
+    ];
+    let mad_want = [
+        0xa880_0000u32,
+        0x0000_0000,
+        0x3f80_0000,
+        0x3f80_0000,
+        0x0000_0000,
+        0x0000_0000,
+    ];
+    for (name, sh) in [("v_mad_legacy_f32", &mad_shader), ("v_mac_legacy_f32", &mac_shader)] {
+        run_cases_on(sh, &mad_cases, &[("hardware", false)], |b, i, _, got| {
+            assert_eq!(got, mad_want[i], "{b}: rdna {name} case {i}: got {got:#010x}, want {:#010x}", mad_want[i]);
+        });
+    }
+
+    // 3. RDNA legacy_mul with denormals
+    let (denorm, neg_denorm, min_normal) = (0x0000_0001u32, 0x8040_0000u32, 0x0080_0000u32);
+    let mul_cases: &[(u32, u32, u32)] = &[
+        (f(0.0), f(f32::INFINITY), f(0.0)),
+        (f(-0.0), f(f32::NAN), f(0.0)),
+        (f(f32::NAN), f(0.0), f(0.0)),
+        (denorm, f(f32::INFINITY), f(0.0)),
+        (f(f32::NAN), neg_denorm, f(0.0)),
+        (denorm, f(2.0f32.powi(100)), f(0.0)),
+        (min_normal, f(2.0), f(f32::MIN_POSITIVE * 2.0)),
+        (f(1.5), f(-4.0), f(-6.0)),
+    ];
+    let mul_in: Vec<[u32; 4]> = mul_cases.iter().map(|&(a, b, _)| [a, b, 0, 0]).collect();
+    run_cases_on(&mul_shader, &mul_in, &[("hardware", false)], |b, i, inp, got| {
+        assert_eq!(got, mul_cases[i].2, "{b}: rdna v_mul_legacy_f32({:#010x}, {:#010x}) = {got:#010x}, want {:#010x}", inp[0], inp[1], mul_cases[i].2);
+    });
+
+    // 4. Branchless LDS sink: OOB writes hit sink (dword 128), never clobbering dword 127,
+    // and OOB reads return 0 (never reading back OOB sink writes).
+    let lds_cases: &[([u32; 4], u32)] = &[
+        ([512, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([1024, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([0xFFFF_FFF0, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([512, 0xDEAD_BEEF, 0xCAFE_BABE, 512], 0x0000_0000),
+        ([508, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xDEAD_BEEF),
+        ([0, 0x1234_5678, 0xCAFE_BABE, 0], 0x1234_5678),
+    ];
+    let lds_in: Vec<[u32; 4]> = lds_cases.iter().map(|&(c, _)| c).collect();
+    run_cases_on(&lds_sink_shader, &lds_in, &[("hardware", false)], |b, i, inp, got| {
+        assert_eq!(
+            got, lds_cases[i].1,
+            "{b}: lds_sink case {i} (write@{}, read@{}) = {got:#010x}, want {:#010x}",
+            inp[0], inp[3], lds_cases[i].1
+        );
+    });
+}

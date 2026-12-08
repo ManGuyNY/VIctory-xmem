@@ -2610,10 +2610,23 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         let all_lanes_map = all_lane_blocks(x.st);
         let mut maybe_partial_wave = false;
+        let has_dword_ds_write = insts().any(|i| {
+            let n = i.name();
+            n.starts_with("ds_write")
+                && !matches!(n, "ds_write_b8" | "ds_write_b16" | "ds_write_b16_d16_hi")
+        });
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
+            if lds_bounds_on()
+                && has_dword_ds_write
+                && s.title_lds_dwords > 0
+                && s.title_lds_dwords < 8160
+            {
+                s.lds_sink = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            }
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
                 !is_mask(phi.value)
@@ -2783,6 +2796,14 @@ impl<'a> Lower<'a> {
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.title_lds_dwords = s.lds_dwords;
+            if lds_bounds_on()
+                && has_dword_ds_write
+                && s.title_lds_dwords > 0
+                && s.title_lds_dwords < 7168
+            {
+                s.lds_sink = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            }
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -6519,6 +6540,18 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        // On RDNA, `dx.op.unary.f32(Sin/Cos)` lowers in RADV via
+        // `nir_normalize_sin_cos` (`x * (1/(2*pi))` -> `v_sin_f32`/`v_cos_f32`).
+        // With `fast` on `x * 2*pi`, RADV cancels `(x * 2*pi) * (1/(2*pi))`
+        // directly to hardware `v_sin_f32`/`v_cos_f32` (and even under
+        // `invariant` position, `2*pi * (1/(2*pi)) == 1.0` bit-exact for all
+        // half/quarter turns and -0.0).
+        if host_rdna() & super::rdna::TRIG != 0 {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, x, k);
+            self.s.m.mark_fast(angle);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -6619,7 +6652,6 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
@@ -6628,17 +6660,32 @@ impl<'a> Lower<'a> {
                 self.s.m.bounded(a, 12).is_some(),
                 self.s.m.bounded(b, 12).is_some(),
             );
-            let not_zero =
-                |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            if a == b
+                || fa && fb
+                || self.s.m.finite_nonzero(a, 12)
+                || self.s.m.finite_nonzero(b, 12)
+            {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            // In stages without `SV_Position` (`nir_propagate_invariant` never
+            // strips `nsz`), the `fmul(nsz)(bcsel(b==0, 0, a), bcsel(a==0, 0, b))`
+            // pattern matches Mesa NIR's `fmulz` unconditionally — even when
+            // operands are non-negative (where `fabs` removal breaks the `fmin`
+            // pattern) or wrapped in outer multiplies/selects.
+            if matches!(self.x.native.stage, HwStage::Cs | HwStage::Ps) {
+                let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                let sa = self.s.m.select(c, bz, zero, a);
+                let sb = self.s.m.select(c, az, zero, b);
+                let m = self.s.m.bin(c, Bin::Mul, sa, sb);
+                self.s.m.mark_fast(m);
                 return m;
             }
-            // Also where one factor is known finite (testing that one alone
-            // would do): the host compiler (Mesa's NIR) takes this form, and
-            // only this one, for its single `v_mul_dx9_zero_f32`; the test of
-            // the finite factor stayed a compare and a select after the
-            // multiply (some 330 of them in the title's ped skinning program,
-            // 2,126 legacy multiplies). Its zero is +0 as the console's.
+            // In position-emitting stages (VS/MS/GS), `nir_propagate_invariant`
+            // marks instructions feeding `SV_Position` exact (no `nsz`), so
+            // keep the `fmin(fabs(a), fabs(b)) == 0 ? 0 : a * b` form that
+            // Mesa's `fmulz` rule matches without `nsz`.
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = {
                 let (a, b) = (self.unary(6, a), self.unary(6, b));
                 self.binary(36, a, b)
@@ -6682,6 +6729,32 @@ impl<'a> Lower<'a> {
     /// the legacy rule that a zero factor makes the product +0 whatever the
     /// other factor is (an infinity or no number too).
     fn legacy_fmad(&mut self, a: V, b: V, acc: V) -> V {
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            // On RDNA (`denorm32 == 0`), FP32 instructions flush denormal
+            // sources and results in hardware, so software `ftz` is redundant.
+            // When `0 * Inf` / `0 * NaN` cannot occur (same condition as
+            // `legacy_mul`), a single fused `v_fma_f32` suffices.
+            let (fa, fb) = (
+                self.s.m.bounded(a, 12).is_some(),
+                self.s.m.bounded(b, 12).is_some(),
+            );
+            if a == b
+                || (fa && fb)
+                || self.s.m.finite_nonzero(a, 12)
+                || self.s.m.finite_nonzero(b, 12)
+            {
+                return self.fmad(a, b, acc);
+            }
+            let c = self.cur;
+            let fused = self.fmad(a, b, acc);
+            let zero = self.s.m.f32(0);
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            let acc_zero = self.s.m.cmp(c, pred::OEQ, acc, zero);
+            let sum = self.s.m.select(c, acc_zero, zero, acc);
+            return self.s.m.select(c, z, sum, fused);
+        }
         let (a, b, acc) = (self.ftz(a), self.ftz(b), self.ftz(acc));
         let c = self.cur;
         let fused = self.fmad(a, b, acc);
@@ -8207,7 +8280,14 @@ impl<'a> Lower<'a> {
             let end = l.s.m.i32(limit);
             let inside = l.s.m.cmp(c, pred::IULT, index, end);
             let last = l.s.m.i32(limit - 1);
-            let index = l.s.m.select(c, inside, index, last);
+            let index = l.s.op(
+                c,
+                "binary.i32",
+                Attr::ReadNone,
+                l.s.t.i32,
+                40,
+                &[index, last],
+            );
             (l.s.m.element(c, lds, index), Some(inside))
         };
         let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
@@ -8354,6 +8434,28 @@ impl<'a> Lower<'a> {
                 for (k, x) in vals.into_iter().enumerate() {
                     stores.push((off + 4 * k as u32, x));
                 }
+            }
+            if let Some(sink) = self.s.lds_sink {
+                let lds = self.s.lds();
+                let sink_v = self.s.m.i32(sink);
+                let two = self.s.m.i32(2);
+                let i32t = self.s.t.i32;
+                for (off, x) in stores {
+                    let c = self.cur;
+                    let o = self.s.m.i32(off);
+                    let at = self.s.m.bin(c, Bin::Add, a, o);
+                    let index = self.s.m.bin(c, Bin::LShr, at, two);
+                    let clamped =
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, sink_v]);
+                    let idx = match guard {
+                        Some(g) => self.s.m.select(c, g, clamped, sink_v),
+                        None => clamped,
+                    };
+                    let p = self.s.m.element(c, lds, idx);
+                    self.s.m.store(c, p, x);
+                }
+                return Ok(());
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
@@ -16563,6 +16665,49 @@ impl<'a> Lower<'a> {
                     // glass showed bands of the same cell.
                     lane = m31(self, lane);
                 }
+                if ballot.is_none() {
+                    if self.s.m.int_k(a) == Some((32, 0)) {
+                        return Ok(b);
+                    }
+                    if self.s.m.int_k(a) == Some((32, u32::MAX as u64)) {
+                        let k32 = k(self, 32);
+                        let i32t = self.s.t.i32;
+                        if name == "v_mbcnt_lo_u32_b32" {
+                            let n = if !wave64 {
+                                lane
+                            } else {
+                                self.s
+                                    .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32])
+                            };
+                            return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                                n
+                            } else {
+                                self.s.m.bin(c, Bin::Add, n, b)
+                            });
+                        } else {
+                            // `v_mbcnt_hi(-1, b)` for wave64 (`lane < 64`):
+                            // adds `lane - min(lane, 32)`. When `b` already
+                            // holds `min(lane, 32)` from `v_mbcnt_lo(-1, 0)`
+                            // (or `min(lane, 32) + base`), the pair collapses
+                            // directly to `lane` (or `lane + base`).
+                            if self.s.m.is_umin_k(b, lane, 32) {
+                                return Ok(lane);
+                            }
+                            if let Some(other) = self.s.m.add_with_umin_k(b, lane, 32) {
+                                return Ok(self.s.m.bin(c, Bin::Add, lane, other));
+                            }
+                            let lo =
+                                self.s
+                                    .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32]);
+                            let n = self.s.m.bin(c, Bin::Sub, lane, lo);
+                            return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                                n
+                            } else {
+                                self.s.m.bin(c, Bin::Add, n, b)
+                            });
+                        }
+                    }
+                }
                 // The set bits of `word` below bit `below`, all from 32 on.
                 let count = |l: &mut Self, word: V, below: V| {
                     let (one, k32, ones) = (k(l, 1), k(l, 32), k(l, u32::MAX));
@@ -19469,7 +19614,6 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
@@ -19477,18 +19621,50 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
+        let (culled, indices) = if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= 512) {
+            let hi_bits = 0x1FF & !(n - 1);
+            let bad_mask = self.s.m.i32(0x8000_0000 | hi_bits | (hi_bits << 10) | (hi_bits << 20));
+            let bad = self.s.m.bin(c, Bin::And, x, bad_mask);
+            let culled = self.s.m.cmp(c, pred::NE, bad, z);
+            let mask = self.s.m.i32(n - 1);
+            let mut indices = [z; 3];
+            for (k, slot) in indices.iter_mut().enumerate() {
+                let i = if k == 0 {
+                    x
+                } else {
+                    let shift = self.s.m.i32(10 * k as u32);
+                    self.s.m.bin(c, Bin::LShr, x, shift)
+                };
+                *slot = self.s.m.bin(c, Bin::And, i, mask);
+            }
+            (culled, indices)
+        } else {
+            let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+            let mask = self.s.m.i32(0x1FF);
+            let mut indices = [z; 3];
+            for (k, slot) in indices.iter_mut().enumerate() {
+                let i = if k == 0 {
+                    x
+                } else {
+                    let shift = self.s.m.i32(10 * k as u32);
+                    self.s.m.bin(c, Bin::LShr, x, shift)
+                };
+                *slot = self.s.m.bin(c, Bin::And, i, mask);
+            }
             if let Some(n) = written {
+                let i32t = self.s.t.i32;
+                let m01 =
+                    self.s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[indices[0], indices[1]]);
+                let max_i = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[m01, indices[2]]);
                 let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                let past = self.s.m.cmp(c, pred::IUGE, max_i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
-            *slot = i;
-        }
+            (culled, indices)
+        };
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));

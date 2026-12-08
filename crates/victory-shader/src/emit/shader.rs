@@ -510,6 +510,9 @@ pub(crate) struct Shader {
     /// Shared memory declared by the title's header, in dwords, before lowering
     /// appends internal exchange/counter dwords (`VICTORY_LDS_BOUNDS`).
     pub title_lds_dwords: u32,
+    /// Dedicated unread scratch dword right after `title_lds_dwords` used as a
+    /// branch-free sink for out-of-bounds `ds_write_*` stores (`VICTORY_LDS_BOUNDS`).
+    pub lds_sink: Option<u32>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -566,6 +569,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             title_lds_dwords: 0,
+            lds_sink: None,
             lds: None,
             main,
             entry,

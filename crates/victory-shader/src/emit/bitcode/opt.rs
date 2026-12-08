@@ -107,12 +107,12 @@ pub(crate) struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     BufferRead(usize, u32, Vec<V>),
-    Bin(u8, V, V),
+    Bin(u8, bool, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
     Select(V, V, V),
     Extract(V, u32),
-    Call(u32, Vec<V>),
+    Call(u32, bool, Vec<V>),
     Gep(Ty, V, Vec<V>),
     Load(V),
 }
@@ -481,13 +481,23 @@ impl Module {
                 Some(bits)
             }
             Op::Cast(Cast::SiToFp, _) => Some(32.0),
-            Op::Cast(Cast::Bitcast, x) => match *x {
-                V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
-                    _ => None,
-                },
-                _ => None,
-            },
+            Op::Cast(Cast::Bitcast, x) => {
+                if matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float)
+                    && self.int_bits(self.type_of(*x)) == Some(32)
+                {
+                    self.bounded_bits(*x, depth)
+                } else {
+                    match *x {
+                        V::Inst(j) => match self.insts[j as usize].op {
+                            Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
+                                of(y)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+            }
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
@@ -526,6 +536,129 @@ impl Module {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// As [`Module::bounded`], for an `i32` holding IEEE-754 f32 bits (peeling
+    /// integer `v_cndmask_b32` selects and sign-bit masks around float values).
+    fn bounded_bits(&self, v: V, depth: u32) -> Option<f32> {
+        if let Some((_, k)) = self.int_k(v) {
+            let f = f32::from_bits(k as u32);
+            return f.is_finite().then(|| f.abs().max(1e-30).log2().ceil());
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y)
+                if matches!(self.types[self.type_of(y).0 as usize], TypeDef::Float) =>
+            {
+                self.bounded(y, depth)
+            }
+            Op::Select(_, a, b) => {
+                Some(self.bounded_bits(a, depth)?.max(self.bounded_bits(b, depth)?))
+            }
+            Op::Bin(Bin::And, a, b) => match (self.int_k(a), self.int_k(b)) {
+                (Some((_, 0x7FFF_FFFF)), _) => self.bounded_bits(b, depth),
+                (_, Some((_, 0x7FFF_FFFF))) => self.bounded_bits(a, depth),
+                _ => None,
+            },
+            Op::Bin(Bin::Xor, a, b) => match (self.int_k(a), self.int_k(b)) {
+                (Some((_, 0x8000_0000)), _) => self.bounded_bits(b, depth),
+                (_, Some((_, 0x8000_0000))) => self.bounded_bits(a, depth),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// True if float `v` is provably finite, non-zero, and non-subnormal
+    /// (`f32::is_normal`), peeling selects, sign/abs modifiers, and `v_cndmask`
+    /// bitcasts.
+    pub(crate) fn finite_nonzero(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_normal();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        match &self.insts[i as usize].op {
+            Op::Select(_, a, b) => {
+                self.finite_nonzero(*a, depth) && self.finite_nonzero(*b, depth)
+            }
+            Op::Bin(Bin::Sub, z, x) if self.float_k(*z) == Some(0.0) => {
+                self.finite_nonzero(*x, depth)
+            }
+            Op::Cast(Cast::Bitcast, x) if self.int_bits(self.type_of(*x)) == Some(32) => {
+                self.finite_nonzero_bits(*x, depth)
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
+                    return false;
+                };
+                code == 6 && args.len() == 2 && self.finite_nonzero(args[1], depth)
+            }
+            _ => false,
+        }
+    }
+
+    fn finite_nonzero_bits(&self, v: V, depth: u32) -> bool {
+        if let Some((_, k)) = self.int_k(v) {
+            return f32::from_bits(k as u32).is_normal();
+        }
+        let V::Inst(i) = v else { return false };
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        match self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, y)
+                if matches!(self.types[self.type_of(y).0 as usize], TypeDef::Float) =>
+            {
+                self.finite_nonzero(y, depth)
+            }
+            Op::Select(_, a, b) => {
+                self.finite_nonzero_bits(a, depth) && self.finite_nonzero_bits(b, depth)
+            }
+            Op::Bin(Bin::And, a, b) => match (self.int_k(a), self.int_k(b)) {
+                (Some((_, 0x7FFF_FFFF)), _) => self.finite_nonzero_bits(b, depth),
+                (_, Some((_, 0x7FFF_FFFF))) => self.finite_nonzero_bits(a, depth),
+                _ => false,
+            },
+            Op::Bin(Bin::Xor, a, b) => match (self.int_k(a), self.int_k(b)) {
+                (Some((_, 0x8000_0000)), _) => self.finite_nonzero_bits(b, depth),
+                (_, Some((_, 0x8000_0000))) => self.finite_nonzero_bits(a, depth),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// True when `v` is `dx.op.binary.i32(UMin=40, x, k)` (in either operand order).
+    pub(crate) fn is_umin_k(&self, v: V, x: V, k: u64) -> bool {
+        let V::Inst(i) = v else { return false };
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        if args.len() != 3 || self.int_k(args[0]).map(|(_, c)| c) != Some(40) {
+            return false;
+        }
+        (args[1] == x && self.int_k(args[2]).map(|(_, c)| c) == Some(k))
+            || (args[2] == x && self.int_k(args[1]).map(|(_, c)| c) == Some(k))
+    }
+
+    /// If `v` is `Add(a, b)` where one operand satisfies `is_umin_k(_, x, k)`,
+    /// returns the other operand.
+    pub(crate) fn add_with_umin_k(&self, v: V, x: V, k: u64) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.is_umin_k(a, x, k) {
+            Some(b)
+        } else if self.is_umin_k(b, x, k) {
+            Some(a)
+        } else {
+            None
         }
     }
 
@@ -852,7 +985,7 @@ impl Module {
                 } else {
                     (*a, *b)
                 };
-                Key::Bin(*op as u8, a, b)
+                Key::Bin(*op as u8, self.fast.contains(&i), a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
@@ -864,7 +997,7 @@ impl Module {
             // serves the uses of another below it (29 of the title's
             // `CS_RaytracingResolve` programs; RDNA2 makes them either way).
             Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.getDimensions" => return None,
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => Key::Call(*f, self.precise.contains(&i), args.clone()),
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
