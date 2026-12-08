@@ -5425,6 +5425,28 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 - **Additional telemetry (`220729`):** 64/64 programs lifted (`17.0` dispatches/f), `hardware RT losses` = **all `0`** (`67.89M` BLAS hits, `636,848` TLAS lookups), `REUSE=1` reclaimed `16,313` overwritten BLASes (`4,598 MB`, `0` check failures), `DEMOTE=1` demoted `26` idle updatable structures (`40 → 27 MB`), `structure buffers made 136 in 21 ms (longest 0.705 ms)`, `BLAS prep 15.1 s` / `TLAS prep 13.4 s` / `3,438 MB` decoded (targeted by Layers 2–4 `#833`/`#834`/`#842`), `hardware RT structure memory` reached `5,056 MB` (`83` 64-MiB blocks, `0` returned with `PACK=0`; texture manager shrunk textures `8.38 → 3.56 GB` to stay within DXGI budget), `0` errors / `0` HWRT warnings / `0` GPUVM faults / `0` clock gaps `> 1.4 s` (max `1.04 s`), spotless `screenshot.png`.
 - **Verdict:** **MERGED** onto `main` and pushed to `origin main` + `fork main`; proceeding next to rebase Layer 2 (`#833` HWRT Memory).
 
+## PR #833 — HWRT Memory (Issue #844 Layer 2, Merged onto `main`)
+
+- **What was taken:** Cherry-picked `-x` all 4 PR #833 commits above `305dfcb` (`e659cab`, `a4477a8`, `fde29e4`, `9bd893a`, Tommie Hansen, `crates/victory-gpu/src/{builder_lean.rs, hwrt.rs, hwrt/decoded_cache.rs, hwrt/lean_real.rs}`) cleanly onto `feat/hwrt-pr-833` off `main` (`cad7816`) with `0` conflicts and `0` shader/pipeline rewarm (bounds `decoded_ibs` upload cache ownership to 512 MiB with 64 KiB placement-aligned charges, batched LRU eviction, 30 s idle expiry, and stale-admission epoch rejection; adds bounded disjoint-range `Ledger::catch_up` and partitioned `builder_lean` real-allocation tracking; gated behind `VICTORY_HW_RT=1`).
+- **Offline verification (`0` warnings):** `victory` release + `victory-gpu` test builds clean (`0` warnings); `victory-gpu` **558 passed / exact 6 known failed** (+16 new PR #833 tests, `0` regressions).
+- **Measured Run (6-min BuildWatch 1440p FSR 4 Quality `downtown`, `VICTORY_HW_RT=1 VICTORY_HW_RT_REUSE=1 VICTORY_HW_RT_DEMOTE=1`, `20261208-222726-rt-buildwatch`, go `21:29:08 UTC`, `samples-20261208-222728.csv`) vs PR #825 (`20261208-220729`) & sw-RT (`20261208-213348`):**
+
+| Metric (330 s measured, 1440p FSR 4 Quality, RT ON) | sw-RT (`213348`) | PR #825 (`220729`) | **PR #833 (`222726`)** | Delta vs. PR #825 |
+|---|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `36.7 / 22.6 / 16.1` | `42.6 / 26.7 / 14.7` | **`44.3 / 27.0 / 16.5`** | **`+1.7 / +0.3 / +1.8`** (`+7.6 / +4.4` vs sw-RT) |
+| Bench `Lowest / Highest` 1 s (FPS) | `26.2 / 59.6` | `26.3 / 65.8` | `22.8` / **`75.5 (+9.7)`** | `+9.7` highest |
+| Frame-time `p50 / p90 / p95 / p99 / max` (ms) | `27.0 / 33.7 / 36.5 / 44.2 / 74.6` | `23.2 / 28.5 / 30.6 / 37.4 / 141.4` | **`22.2 / 28.5 / 30.6 / 37.0 / 108.3`** | **`-1.0` p50, `-0.4` p99, `-33.1` max** |
+| Frames `> 50 ms` / `> 100 ms` | `56 / 0` | `42 / 6` | **`32 (-24%) / 2 (-67%)`** | **`-10` >50ms, `-4` >100ms** |
+| OLS fit `@6.5k / @8.0k` draws (ms / FPS) | `27.53 (36.3) / 30.18 (33.1)` | `23.78 (42.0) / 26.10 (38.3)` | **`23.40 (42.7) / 25.73 (38.9)`** | **`-0.38 / -0.37 ms`** |
+| Draw buckets `2–4k / 4–6k / 6–8k / 8–10k` (FPS) | `49.9 / 41.5 / 36.4 / 31.6` | `58.1 / 45.6 / 41.1 / 36.2` | **`60.2 / 48.3 / 42.2 / 37.9`** | **`+2.1 / +2.7 / +1.1 / +1.7`** |
+| `gpu_wait / prep / copy` (ms) & `BLAS prep` | `14.22 / 3.50 / 0.67` / — | `9.47 / 3.95 / 0.65` / `15,101 ms` | **`9.14 / 3.97 / 0.61` / `11,805 ms (-21.8%)`** | **`-3.3 s` BLAS prep** |
+| `Shared GPU (GTT)` / `System RAM` / `Tex` (HUD) | `9.64 / 21.2 / 8.38 GB` | `13.58 / 23.7 / 3.56 GB` | **`9.64 / 21.0 / 4.75 GB`** | **`-3.94 GB` GTT / `-2.7 GB` RAM / `+1.19 GB` tex!** |
+| `texture_late written / new / sharper` (`>50ms`) | `34.9 / 47.5 / 47.1 ms (10/18/17)` | `24.6 / 35.2 / 35.4 ms (3/0/0)` | **`19.8 / 35.2 / 34.8 ms (4/1/0)`** | **`-19.4%` written_to_shown** |
+| Peak `VRAM / RAM` (GB) & `sysfs power / sclk` | `15.8 / 4.7` / `194 W / 2743` | `18.0 / 4.5` / `205 W / 2706` | `18.6 / 4.8` / `205 W / 2724` | `99.7%` card busy |
+
+- **Additional telemetry (`222726`):** `DecodedCache` capped cleanly at `peak_charged_bytes = 536,870,912` (**512.0 MiB** exact), `447.6 MiB` end (`6,946` entries), `597,926` hits / `78,260` misses (`88.4%` hit rate), `38,136` evicted + `33,178` expired (`0` oversized, `0` stale); `64/64` RT programs lifted, `hardware RT losses` = **all `0`** (`70.9M` BLAS hits, `653,471` TLAS lookups), `REUSE=1` reclaimed `16,177` overwritten BLASes (`3,573 MB`, `0` check failures), `0` errors / `0` HWRT warnings / `0` GPUVM faults / `0` pipeline misses / `0` clock gaps `> 1.4 s` (max `1.04 s`), spotless `screenshot.png`.
+- **Verdict:** **MERGED** onto `main` and pushed to `origin main` + `fork main`; proceeding next to rebase Layer 3 (`#834` HWRT Geometry).
+
 
 
 
