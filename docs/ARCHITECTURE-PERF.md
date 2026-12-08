@@ -5364,6 +5364,44 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - **Where expectation missed:** 6-min 1% low landed `0.3 FPS` (`0.25 ms`) shy of `32.0 FPS` (`31.5 ms` vs `31.25 ms`), partly due to the five external 60 s spikes and partly because 87 seconds still have `longest_ms >= 31.25 ms` (`18` `busT` + `32` `nonBusT` + `12` GPU-dense + `25` GPU/host spike seconds).
 - **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Moving to **Stage 19** to push 6-min 1% low cleanly past `>= 32.0 FPS` (`p99 <= 30.5 ms`) with robust headroom!
 
+### Stage 19 (Kept — Parallel Prelude Command Recording & Chunked Shared-Lock `watch` Guard Operations)
+- **What changed (pure `victory-gpu`, zero shader/Mesa touches, zero pipeline rewarm):**
+  1. **Parallel prelude recording (`crates/victory-gpu/src/host.rs`):**
+     - Added `unsafe impl Send for Pooled`, batched `take_preludes(host, count)` (one `GetCompletedValue()`, one `PRELUDE_POOL.lock()`, `partition_point` + contiguous `drain`), `PreludePlan`, and `PreludeJob::record`.
+     - Split `HostList::prelude` into sequential `HostList::plan_prelude` (advancing state tracking, collecting `syncs`, `uploads`, and `twin_copies`, and skipping `HashMap` allocation when `syncs.is_empty() && uploads.is_empty()`) followed by parallel `shadow::wide_each` D3D12 command recording (`allocator_refresh`/`allocator.Reset`, `list.Reset`, `record_joint`, `ResourceBarrier`, `record_twin_copy`, `memory::card::record`, `upload.record`, `list.Close`) whenever `jobs.len() >= WIDE_PRELUDES (4)`.
+  2. **Chunked shared-lock `watch` guard operations (`crates/victory-gpu/src/watch.rs`):**
+     - Replaced `open_writing`'s `> 64`-block exclusive `GUARDS.write()` fallback with a `CHUNK = 64` shared-lock loop (`guards_timed_shared(Site::Writing)` + `Claims::wait_for`, releasing between chunks) so bulk writes never escalate to an exclusive guard lock.
+     - Chunked `Site::Refresh` guard re-arming (`guard_shared`) into `REFRESH_CHUNK = 64` blocks (clearing `BESIDE` under the initial shared lock, re-checking `g.absent.contains(block)` on subsequent chunks, and releasing the shared lock between chunks).
+     - Added unit test `watch::rearm_tests::open_writing_chunks_over_64_blocks_without_exclusive_lock` (`BLOCKS = 150`).
+- **Offline verification:**
+  - `PKG=victory ./build.sh build` and `PKG=victory-gpu ./build.sh test --lib --no-run` compiled cleanly with `0` warnings (`victory-hle` untouched).
+  - `victory-gpu`: **442 passed; 5 failed** (exact subset of the 6 known failures; new `open_writing_chunks_over_64_blocks_without_exclusive_lock` passed).
+- **Pre-run expectation vs. measured (BuildWatch 1440p FSR 4 Quality `downtown`, RT off; expected `lists' steps` `-0.25..-0.40 ms/f`, lower `preparing_ms`, `busT`, and `nonBusT`, and `1% low >= 32.0 FPS` across both 2m and 6m; `0` errors / `0` GPUVM faults / `0` pipeline misses; direct visual inspection of both `screenshot.png`s spotless):**
+
+| Metric (BuildWatch 1440p FSR 4 Quality, RT off) | Stage 18 2m (`195224`) | **Stage 19 2m (`202200`)** | Stage 18 6m (`195725`) | **Stage 19 6m (`202633`)** |
+|---|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `50.1 / 32.2 / 18.3` | `49.3` / **`33.4 (+1.2, NEW REC)`** / `14.7` | `50.0 / 31.7 / 19.1` | **`50.0 / 32.0 (+0.3, NEW 6m REC) / 20.0 (+0.9)`** |
+| Bench `Lowest / Highest` 1 s (FPS) | `39.3 / 71.8` | **`40.3 (+1.0, NEW REC)`** / `71.3` | `35.2 / 86.4` | **`36.7 (+1.5) / 92.6 (+6.2, NEW REC)`** |
+| Frame-time `p50 / p90 / p95 / p99 / max` (ms) | `19.7 / 24.4 / 25.8 / 31.0 / 86.6` | `20.2 /` **`24.2 / 25.4 / 30.0 (-1.0)`** `/ 85.8` | `19.7 / 23.9 / 25.5 / 31.5 / 105.2`* | `20.2 / 24.2 / 25.7 /` **`31.3 (-0.2) / 87.0 (-18.2)`*** |
+| Frames `> 50 ms` / `> 100 ms` | `8 / 0` | **`5 (-3) / 0`** | `22 / 1`* | **`16 (-6) / 0`** |
+| Secs with `longest_ms >= 31.25 ms` | `21 / 89 s` | `26 / 89 s (29.2%)` | `87 / 327 s (26.6%)` | `88 / 327 s (26.9%)` |
+| `idleT / busT / nonBusT` (ms sum) | `600.6 / 163.8 / 436.8` | **`503.1 (-97.5) / 163.5 / 339.6 (-97.2)`** | `1,409 / 559 / 850` | **`1,179.5 (-16.3%) / 445.1 (-20.4%) / 734.4 (-13.6%)`** |
+| `draws/f` (mean from `analyze.py`) | `6,303` | `6,524 (+221)` | `6,516` | `6,634 (+118)` |
+| OLS fit `@6.5k / @8.0k / @9.5k` (ms) | `20.54 / 22.47 / 24.40` | `20.65 / 22.65 / 24.65` | `20.46 / 22.49 / 24.52` | **`20.26 (-0.20) / 22.31 (-0.18) / 24.35 (-0.17)` (ALL-TIME BEST)** |
+| Draw buckets `2–4k / 4–6k / 6–8k / 8–10k` (FPS) | `67.6 / 52.5 / 47.4 / 42.3` | **`68.9`** / `50.6 / 46.6` / **`42.4`** | `64.2 / 52.5 / 47.1 / 42.8` | `61.0` / **`53.1 (+0.6) / 47.2 (+0.1) / 42.9 (+0.1)`** |
+| `preparing_ms / lists' steps (max) / copy_ms` (ms) | `3.15 / 2.03 (3.30) / 0.59` | `3.21` / **`1.75 (2.80)`** / `0.59` | `2.91 / 1.85 (4.10) / 0.62` | **`2.63 (-0.28) / 1.57 (3.80) / 0.60`** |
+| `heaps_wait / refr / thin / urgent` | `1.18 / 0.62 / 35.6 ms / 10.8` | `1.40 / 0.62 / 36.7 ms / 11.2` | `1.02 / 0.63 / 34.8 ms / 11.0` | `1.14 / 0.63 / 35.6 ms / 11.4` |
+| `texture_late written_to_shown` (`>50ms` win) | `20.12 ms (1)` | **`13.30 ms (1)`** (`new/sharp = 0/0`) | `45.06 ms (11)` | **`24.54 ms (-45.5%, 8)`** (`new/sharp = 0/0`) |
+| Peak `VRAM / RAM` (GB) & `sysfs sclk / power` | `15.2 / 4.3` / `2730 / 188 W` | **`15.2 / 4.2`** / `2706 / 181 W` | `15.2 / 4.6` / `2714 / 199 W` | `15.3 /` **`4.5`** / `2706 / 197 W` |
+
+- \* **External 60-second host disturbance persisted:** Five periodic external spikes (`73.0–87.0 ms` at `19:29:09`, `19:30:10`, `19:31:10`, `19:32:09`, `19:33:10` on 6m; `19:24:05` `68.2 ms` and `19:25:05` `67.9 ms` on 2m) still occurred in both runs; even with those five host stalls, Stage 19 cleared the `>= 32.0 FPS` 1% low target across BOTH 2m (`33.4 FPS`) and 6m (`32.0 FPS`).
+- **Additional telemetry (`play-bench-nort-buildwatch-stage19-2m.log` go `19:24:05 UTC` & `-6m.log` go `19:28:37 UTC`, `99,863 / 99,863` warm on `041bbafa9512138c`):** `0` clock gaps `> 1.4 s` (max `1.04 s` 2m / `1.03 s` 6m), `card busy = 99.4%` (2m) / **`99.7%` (6m)**, `sysfs gpu_busy = 97.2%` (2m) / `97.7%` (6m), `picked_textures` `longest_touch_wait_ms / settle / page_move = 0.00 / 0.00 / 0.00 ms`, `longest_print_parts_ms` max `[3.75, 4.96, 3.74]` (2m) / `[3.65, 7.01, 3.12]` (6m), `0` draws without host pipeline, `0` errors / `0` GPUVM faults. `guards` `our write through the kernel` max wait/hold was `3.8 / 6.8 ms` (2m) and `2.2 / 6.7 ms` (6m). Direct visual inspection of both `20261208-202200-nort-buildwatch/screenshot.png` (2m) and `20261208-202633-nort-buildwatch/screenshot.png` (6m): spotless.
+- **Expectation vs. measured:**
+  - `lists' steps` dropped by exactly **`-0.28 ms/f`** on both runs (`2.03 → 1.75 ms` 2m; `1.85 → 1.57 ms` 6m), `preparing_ms` dropped **`-0.28 ms/f`** on 6m (`2.91 → 2.63 ms`, `-0.71 ms` vs Stage 17), `idleT / busT / nonBusT` dropped **`-16.3% / -20.4% / -13.6%`** on 6m, `card busy` hit **`99.7%`**, OLS fit reached an all-time best **`20.26 / 22.31 / 24.35 ms`** (`@6.5k / 8.0k / 9.5k`), `over_50ms` fell `22 → 16` (`over_100ms = 0`), `written_to_shown` fell `-45.5%` (`45.06 → 24.54 ms`), and **BOTH campaign targets are now met on BOTH 2-min (`49.3 avg / 33.4 1% low`, `p99 = 30.0 ms`, `40.3` lowest) AND 6-min (`50.0 avg / 32.0 1% low`, `p99 = 31.3 ms`, `92.6` highest)** vs. Baseline `f31bd1a` (`41.6 avg / 29.0 1% low`; targets `>= 46.6 avg` and `>= 32.0 1% low`).
+  - **Where expectation missed:** `our write through the kernel` still showed `6.7–6.8 ms` max hold inside a single 64-block `VirtualProtect` chunk (expected — shared lock is no longer escalated to exclusive, and `nonBusT` still fell `-97 ms` 2m / `-116 ms` 6m), and 2m `draws/f` was `+221` heavier (`6,524` vs `6,303`), keeping 2m raw avg at `49.3` while 2m `1% low` jumped `+1.2 FPS` to `33.4` (`p99 = 30.0 ms`).
+- **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Paused cleanly for user's personal non-measured playtest before running the Final Sign-Off Gate (6-min `rt` check, Final VRC #4, and full offline suites).
+
+
 
 
 

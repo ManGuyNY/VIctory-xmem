@@ -2513,42 +2513,69 @@ fn guard_shared(
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
-    let mut run: Option<(usize, usize)> = None;
+    // Clear `BESIDE` bits for the blocks we are reporting as written while
+    // still under the initial shared lock so any concurrent `card_wrote` after
+    // releasing the lock between chunks is never lost.
     for &block in &written {
-        if let Some((from, to)) = run
-            && to != block
-        {
-            protect_claimed(&g, from, to);
-            run = None;
-        }
-        // Told as written by this, and read by the caller after.
         BESIDE.take(block);
-        if g.protected.contains(block) {
-            if let Some((from, to)) = run.take() {
-                protect_claimed(&g, from, to);
-            }
-            if g.clean.contains(block) {
+    }
+    const REFRESH_CHUNK: usize = 64;
+    let rearm_chunk = |g: &Guards, blocks: &[usize], check_absent: bool| {
+        let mut run: Option<(usize, usize)> = None;
+        for &block in blocks {
+            if check_absent && g.absent.contains(block) {
+                if let Some((from, to)) = run.take() {
+                    protect_claimed(g, from, to);
+                }
                 continue;
             }
-            // (No other claim is held here.)
-            let mut claims = Claims::wait_for(&[block]);
-            if g.protected.contains(block)
-                && !g.clean.contains(block)
-                && cleanable(block)
-                && cover(&g, block, block + 1, Some(&mut claims))
+            if let Some((from, to)) = run
+                && to != block
             {
-                g.clean.insert(block);
+                protect_claimed(g, from, to);
+                run = None;
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
-            run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect_claimed(&g, from, to);
+            if g.protected.contains(block) {
+                if let Some((from, to)) = run.take() {
+                    protect_claimed(g, from, to);
+                }
+                if g.clean.contains(block) {
+                    continue;
+                }
+                // (No other claim is held here.)
+                let mut claims = Claims::wait_for(&[block]);
+                if g.protected.contains(block)
+                    && !g.clean.contains(block)
+                    && cleanable(block)
+                    && cover(g, block, block + 1, Some(&mut claims))
+                {
+                    g.clean.insert(block);
+                }
+            } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+                run = Some((run.map_or(block, |r| r.0), block + 1));
+            } else if let Some((from, to)) = run.take() {
+                protect_claimed(g, from, to);
+            }
+        }
+        if let Some((from, to)) = run {
+            protect_claimed(g, from, to);
+        }
+    };
+    if written.len() <= REFRESH_CHUNK {
+        rearm_chunk(&g, &written, false);
+        drop(g);
+    } else {
+        let mut chunks = written.chunks(REFRESH_CHUNK);
+        if let Some(first_chunk) = chunks.next() {
+            rearm_chunk(&g, first_chunk, false);
+        }
+        drop(g);
+        for chunk in chunks {
+            let g = guards_timed_shared(Site::Refresh);
+            rearm_chunk(&g, chunk, true);
+            drop(g);
         }
     }
-    if let Some((from, to)) = run {
-        protect_claimed(&g, from, to);
-    }
-    drop(g);
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(
         crate::faultbook::What::Asked,
@@ -2935,64 +2962,74 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 }
 
 /// Opens guarded blocks in `[at, end)` under the shared guards lock using
-/// ordered per-block [`Claims`] (renderer port #6 protocol), falling back to
-/// the exclusive lock only for bulk ranges exceeding 64 protected blocks.
+/// ordered per-block [`Claims`] (renderer port #6 protocol), chunked in
+/// batches of 64 blocks so large streaming writes never escalate to the
+/// exclusive write lock or stall unrelated page faults and remappings.
 fn open_writing(at: usize, end: usize) -> usize {
+    const CHUNK: usize = 64;
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
         return 0;
     }
-    let g = guards_timed_shared(Site::Writing);
-    let mut views: Vec<usize> = g.protected.range(first..last).collect();
-    if views.is_empty() {
-        return 0;
-    }
-    if views.len() > 64 {
-        drop(g);
-        let g = guards_timed(Site::Writing);
-        return open(&g, at, end);
-    }
-    loop {
-        let _claims = Claims::wait_for(&views);
-        let blocks: Vec<usize> = g.protected.range(first..last).collect();
-        if blocks.is_empty() {
-            return 0;
+    let mut opened = 0usize;
+    let mut cursor = first;
+    while cursor < last {
+        let g = guards_timed_shared(Site::Writing);
+        let mut views: Vec<usize> = g.protected.range(cursor..last).take(CHUNK).collect();
+        if views.is_empty() {
+            break;
         }
-        let aliased: Vec<usize> = g.aliased.range(first..last).collect();
-        let mut alias_views: Vec<(usize, Vec<usize>)> = Vec::with_capacity(aliased.len());
-        let mut need = blocks.clone();
-        for block in aliased {
-            let others: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
-                .into_iter()
-                .map(|p| p / BLOCK)
-                .collect();
-            need.extend_from_slice(&others);
-            alias_views.push((block, others));
-        }
-        need.sort_unstable();
-        need.dedup();
-        if need.iter().any(|b| views.binary_search(b).is_err()) {
-            views = need;
-            continue;
-        }
-        for (block, others) in alias_views {
-            g.aliased.remove(block);
-            #[cfg(feature = "diagnostics")]
-            let mut opened = 0u64;
-            for other in others {
-                #[cfg(feature = "diagnostics")]
-                if g.clean.contains(other) {
-                    opened += 1;
-                }
-                g.clean.remove(other);
-                PUBLISHED.clear(other);
+        let more = views.len() == CHUNK;
+        let chunk_last = views.last().copied().unwrap() + 1;
+        loop {
+            let _claims = Claims::wait_for(&views);
+            let blocks: Vec<usize> = g.protected.range(cursor..chunk_last).collect();
+            if blocks.is_empty() {
+                break;
             }
-            #[cfg(feature = "diagnostics")]
-            ALIASES[1].fetch_add(opened, std::sync::atomic::Ordering::Relaxed);
+            let aliased: Vec<usize> = g.aliased.range(cursor..chunk_last).collect();
+            let mut alias_views: Vec<(usize, Vec<usize>)> = Vec::with_capacity(aliased.len());
+            let mut need = blocks.clone();
+            for block in aliased {
+                let others: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
+                    .into_iter()
+                    .map(|p| p / BLOCK)
+                    .collect();
+                need.extend_from_slice(&others);
+                alias_views.push((block, others));
+            }
+            need.sort_unstable();
+            need.dedup();
+            if need.iter().any(|b| views.binary_search(b).is_err()) {
+                views = need;
+                continue;
+            }
+            for (block, others) in alias_views {
+                g.aliased.remove(block);
+                #[cfg(feature = "diagnostics")]
+                let mut alias_opened = 0u64;
+                for other in others {
+                    #[cfg(feature = "diagnostics")]
+                    if g.clean.contains(other) {
+                        alias_opened += 1;
+                    }
+                    g.clean.remove(other);
+                    PUBLISHED.clear(other);
+                }
+                #[cfg(feature = "diagnostics")]
+                ALIASES[1].fetch_add(alias_opened, std::sync::atomic::Ordering::Relaxed);
+            }
+            unguard(&g, &blocks);
+            opened += blocks.len();
+            break;
         }
-        unguard(&g, &blocks);
-        return blocks.len();
+        drop(g);
+        if !more {
+            break;
+        }
+        cursor = chunk_last;
     }
+    opened
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -6128,5 +6165,41 @@ mod rearm_tests {
         drop(a);
         t.join().unwrap();
         assert!(entered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn open_writing_chunks_over_64_blocks_without_exclusive_lock() {
+        const BLOCKS: usize = 150;
+        let len = BLOCKS * BLOCK;
+        // SAFETY: a fresh allocation of our own, freed before return.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        // Protect all 150 blocks via `protect_claimed` under the shared lock.
+        let first = at / BLOCK;
+        let last = (at + len) / BLOCK;
+        {
+            let g = guards_shared(Site::Test);
+            protect_claimed(&g, first, last);
+        }
+        assert!(PROTECTED.any(first, last));
+        // Hold a shared guards lock while calling `open_writing`: if it ever
+        // attempted to escalate to the exclusive lock for >64 blocks it would
+        // deadlock here.
+        let _shared = guards_shared(Site::Test);
+        let opened = open_writing(at, at + len);
+        assert_eq!(opened, BLOCKS);
+        assert!(!PROTECTED.any(first, last));
+        drop(_shared);
+        // SAFETY: our allocation from above.
+        unsafe {
+            VirtualFree(at as *mut _, 0, MEM_RELEASE);
+        }
     }
 }
