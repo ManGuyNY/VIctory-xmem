@@ -12702,10 +12702,16 @@ impl<'a> Lower<'a> {
         let Val::I32(base) = self.user(a.param, 0) else {
             return None;
         };
-        let k = self.s.m.i32(a.offset.wrapping_add(4 * u32::from(first)));
-        let at = self.s.m.bin(target, Bin::Add, base, k);
-        let whole = self.s.m.i32(!31);
-        Some(self.s.m.bin(target, Bin::And, at, whole))
+        // `base` (a descriptor table locator from `draw.rs`) is always 32-byte
+        // aligned, so clearing the low 5 bits of the constant offset at compile
+        // time gives `(base + k) & !31` without runtime alignment SALU and lets
+        // GFX11 fold the constant offset straight into `s_buffer_load`.
+        let k = a.offset.wrapping_add(4 * u32::from(first)) & !31;
+        if k == 0 {
+            return Some(base);
+        }
+        let k = self.s.m.i32(k);
+        Some(self.s.m.bin(target, Bin::Add, base, k))
     }
 
     fn view_handle(
@@ -12764,6 +12770,48 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn raw_dword(&mut self, h: V, at: V) -> V {
+        let c = self.cur;
+        let (u, al, mask) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i32(4),
+            self.s.m.i8(1),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        self.s.m.mark_pure(r);
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
+    }
+
+    fn raw_words3(&mut self, h: V, at: V) -> [V; 3] {
+        let c = self.cur;
+        let (u, al, mask) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i32(16),
+            self.s.m.i8(7),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        self.s.m.mark_pure(r);
+        [0, 1, 2].map(|n| {
+            let x = self.s.m.extract(c, r, n);
+            self.as_int(x)
+        })
+    }
+
     fn record_load(&mut self, locator: V) -> [V; 4] {
         let key = (self.cur, locator);
         if let Some(&words) = self.record_loads.get(&key) {
@@ -12777,20 +12825,15 @@ impl<'a> Lower<'a> {
     }
 
     /// Where the record at `locator` is read, every word of its 32-byte
-    /// slot: the words that name the view and the places or the range it
-    /// carries after them. The host's copy holds whole slots
-    /// (`records::round`), so what a record carries is read where its own
-    /// words are, and title memory's table pages need not be shown for it.
+    /// slot. Table (`RootType::Table`) and heap (`USER_RECORDS`) locators are
+    /// remapped into `heap_copy` once on the CPU in `draw.rs`, and `from_memory`
+    /// locators are remapped at load time via [`Self::records_copied`].
     fn record_at(&mut self, locator: V) -> V {
-        if super::shader::records_copy() {
-            self.records_copied(locator)
-        } else {
-            locator
-        }
+        locator
     }
 
-    /// Where the record at `locator` is read: in the host's copy of the
-    /// title's view heap on the card if it holds one of that heap
+    /// Where a `from_memory` record at `locator` is read: in the host's copy of
+    /// the title's view heap on the card if it holds one of that heap
     /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
     /// bytes, the copy's first locator), else in title memory.
     fn records_copied(&mut self, locator: V) -> V {
@@ -12811,11 +12854,7 @@ impl<'a> Lower<'a> {
         let within = self.s.m.bin(c, Bin::Sub, locator, from);
         let held = self.s.m.cmp(c, pred::IULT, within, bytes);
         let copied = self.s.m.bin(c, Bin::Add, within, to);
-        let at = self.s.m.select(c, held, copied, locator);
-        // `locator`, `from` and `to` are 32-byte-aligned slot addresses; keep
-        // that alignment visible to NIR/ACO across the runtime `select`.
-        let whole = self.s.m.i32(!31);
-        self.s.m.bin(c, Bin::And, at, whole)
+        self.s.m.select(c, held, copied, locator)
     }
 
     fn records_table_handle(&mut self) -> V {
@@ -12909,12 +12948,16 @@ impl<'a> Lower<'a> {
     /// record that names no view or carries no range of its own (words 4 to
     /// 7 of another record) gives no bytes. Branch-free, and no load waits
     /// for another but the record's.
-    /// Pre-decoded `[base, len, chunk]` of the buffer view of the record at
-    /// `locator` (`records_carry_ranges()`): reads words 0..7 in one 32-byte
-    /// cache line (`record_load` + `raw_words` at +16, fused by ACO into a
-    /// single claused `s_buffer_load_dwordx8`), verifies `RECORD_TAG` and the
-    /// ownership bits in words 6..7 (`record_range_words`), and returns
-    /// `[base, len, chunk]` branch-free with zero 64-bit address or CBV decode.
+    /// Pre-decoded `[base, len, chunk_or_slot]` of the buffer view of the record
+    /// at `locator` (`records_carry_ranges()`):
+    /// - When `records_copy()` is on, `records::encode_card_slot` pre-validates
+    ///   every GPU-visible slot (`heap_copy`, `aside`, `uav_aside`) so words 4..6
+    ///   directly hold `[base, len, records() + chunk]` (or `[0, 0, records()]`
+    ///   if invalid): ONE 3-dword load (`s_buffer_load_dwordx4`), zero validation
+    ///   SALU, and half the SMEM bandwidth and SGPR footprint.
+    /// - When `records_copy()` is off (`VICTORY_RECORDS_COPY=0` or unit tests),
+    ///   reads words 0..7 and validates `RECORD_TAG` and words 6..7 ownership
+    ///   bits in the shader, returning `[base, len, chunk]`.
     fn record_carried(&mut self, locator: V) -> [V; 3] {
         use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_MARK, RECORD_TAG, RECORDS_CHUNKS};
         let key = (self.cur, locator);
@@ -12924,6 +12967,15 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         {
             self.record_ranges_carried += 1;
+        }
+        if super::shader::records_copy() {
+            let h = self.records_handle();
+            let c = self.cur;
+            let at = self.s.m.i32(RECORD_RANGE_AT);
+            let at = self.s.m.bin(c, Bin::Add, locator, at);
+            let range = self.raw_words3(h, at);
+            self.record_carried.insert(key, range);
+            return range;
         }
         let [tag, first, second, _] = self.record_load(locator);
         let h = self.records_handle();
@@ -12974,31 +13026,35 @@ impl<'a> Lower<'a> {
     }
 
     /// The heap slot the host gave the view of the record at `locator`: when
-    /// `records_copy()` is on, `records::round` / `init_heap_copy` / `beside`
-    /// maintain the live refcounted canonical slot directly in `word3 & RECORD_SLOTS`
-    /// so texture and typed-buffer lookups skip `carried_places` and both `PLACES`
-    /// table loads completely (branch-free, 3 SALU, full SMEM clausing). When
-    /// `records_copy()` is off (`VICTORY_RECORDS_COPY=0` or unit tests), falls
-    /// back to the two `PLACES` slots.
+    /// `records_copy()` is on, `records::encode_card_slot` stores the
+    /// pre-validated, pre-clamped live canonical slot directly in word 3
+    /// (`at + 12`, `0` if invalid/not-viewed), so texture and typed-buffer
+    /// lookups take ONE `s_buffer_load_dword` with zero validation SALU and
+    /// zero heap-limit clamp. When `records_copy()` is off
+    /// (`VICTORY_RECORDS_COPY=0` or unit tests), falls back to the two `PLACES`
+    /// slots.
     fn record_slot(&mut self, locator: V, carried: bool) -> V {
         use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
         let key = (self.cur, locator);
         if let Some(&slot) = self.record_slots.get(&key) {
             return slot;
         }
-        let [tag, first, second, word3] = self.record_load(locator);
+        if super::shader::records_copy() {
+            let h = self.records_handle();
+            let c = self.cur;
+            let k12 = self.s.m.i32(12);
+            let at = self.s.m.bin(c, Bin::Add, locator, k12);
+            let slot = self.raw_dword(h, at);
+            self.record_slots.insert(key, slot);
+            return slot;
+        }
+        let [tag, first, second, _] = self.record_load(locator);
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let zero = k(self, 0);
         let slots = k(self, RECORD_SLOTS);
         let expected = k(self, RECORD_TAG);
         let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
-        if super::shader::records_copy() {
-            let raw = self.s.m.bin(c, Bin::And, word3, slots);
-            let slot = self.s.m.select(c, valid, raw, zero);
-            self.record_slots.insert(key, slot);
-            return slot;
-        }
         let places = self.records_places_handle();
         let ats = if carried {
             #[cfg(test)]
@@ -13096,11 +13152,20 @@ impl<'a> Lower<'a> {
                 let access = props.0 & 0xF000;
                 let written = access & 0x1000 != 0;
                 let c = self.cur;
-                let first = self
-                    .s
-                    .m
-                    .i32(super::shader::records() + if written { RECORDS_CHUNKS } else { 0 });
-                let slot = self.s.m.bin(c, Bin::Add, chunk, first);
+                let slot = if super::shader::records_copy() {
+                    if written {
+                        let uav_off = self.s.m.i32(RECORDS_CHUNKS);
+                        self.s.m.bin(c, Bin::Add, chunk, uav_off)
+                    } else {
+                        chunk
+                    }
+                } else {
+                    let first = self
+                        .s
+                        .m
+                        .i32(super::shader::records() + if written { RECORDS_CHUNKS } else { 0 });
+                    self.s.m.bin(c, Bin::Add, chunk, first)
+                };
                 let h =
                     self.s
                         .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
@@ -13133,9 +13198,10 @@ impl<'a> Lower<'a> {
                         .s
                         .heap_handle_at(c, twin, false, nonuniform, props, true));
                 }
+                let bounded = super::shader::records_copy();
                 Ok(self
                     .s
-                    .heap_handle_at(c, slot, false, nonuniform, props, false))
+                    .heap_handle_at(c, slot, false, nonuniform, props, bounded))
             }
         }
     }
@@ -13600,6 +13666,9 @@ impl<'a> Lower<'a> {
             if from_memory {
                 let space = self.s.m.i32(super::shader::RECORDS_SPACE);
                 at = self.s.m.bin(c, Bin::Sub, at, space);
+                if super::shader::records_copy() {
+                    at = self.records_copied(at);
+                }
             }
             let whole = self.s.m.i32(!31);
             return Ok(self.s.m.bin(c, Bin::And, at, whole));
@@ -13673,6 +13742,9 @@ impl<'a> Lower<'a> {
             if from_memory {
                 let space = self.s.m.i32(super::shader::RECORDS_SPACE);
                 addr = self.s.m.bin(c, Bin::Sub, addr, space);
+                if super::shader::records_copy() {
+                    addr = self.records_copied(addr);
+                }
             }
             let whole = self.s.m.i32(!31);
             return Ok(self.s.m.bin(c, Bin::And, addr, whole));
@@ -21453,6 +21525,50 @@ mod tests {
                 hashed.dxil.len()
             );
         }
+    }
+
+    /// With `records_copy()` enabled, table locators are remapped on the CPU
+    /// and card slots are pre-validated (`word3` = live slot, `words 4..6` =
+    /// `[base, len, chunk_slot]`): neither `PLACES` hashing nor per-descriptor
+    /// remap/validation is emitted, shrinking the lowered DXIL significantly.
+    #[test]
+    fn records_copy_uses_prevalidated_slots_and_cpu_remapped_tables() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_COPY_HERE, RECORDS_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let run = |copy: bool| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(copy));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let raw = run(false);
+        let pre = run(true);
+        assert_eq!(pre.record_places, (0, 0), "prevalidated slot skips PLACES");
+        assert_eq!(pre.record_ranges, (0, 1), "buffer uses record_carried");
+        assert!(
+            pre.dxil.len() < raw.dxil.len(),
+            "prevalidated records_copy DXIL ({}) must be smaller than raw ({})",
+            pre.dxil.len(),
+            raw.dxil.len()
+        );
     }
 
     /// A typed buffer read through its record keeps hashing its key's places at

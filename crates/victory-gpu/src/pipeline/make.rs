@@ -85,9 +85,6 @@ impl Pending {
     /// Quad sample mask variant of `base` (`super::quad_pipeline`): reuses
     /// `base`'s shaders and graphics state under its own 32-hex key.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
-        let mut h = blake3::Hasher::new();
-        h.update(b"victory quad mask ");
-        h.update(base.key.as_bytes());
         Pending {
             screen: base.screen,
             shaders: base.shaders.clone(),
@@ -95,7 +92,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: h.finalize().to_hex()[..32].to_owned(),
+            key: quad_key(&base.key),
             used: AtomicBool::new(false),
             base: Some(base.clone()),
         }
@@ -476,15 +473,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// Deduplicates quad-mask variants across title pipelines with the same key.
+/// Deterministic 32-hex key of the quad sample mask variant of `base_key`.
+pub(super) fn quad_key(base_key: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"victory quad mask ");
+    h.update(base_key.as_bytes());
+    h.finalize().to_hex()[..32].to_owned()
+}
+
+/// Deduplicates quad-mask variants across title pipelines with the same key,
+/// and notes each newly seen variant in `known-pipelines.bin` so `victory warm`
+/// precompiles it ahead of future runs.
 pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
     static VARIANTS: Mutex<Option<BTreeMap<String, Arc<Pending>>>> = Mutex::new(None);
     let candidate = Pending::quad_of(base);
     let mut map = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_with(BTreeMap::new)
+    let inserted = !map
+        .get_or_insert_with(BTreeMap::new)
+        .contains_key(&candidate.key);
+    let entry = map
+        .get_or_insert_with(BTreeMap::new)
         .entry(candidate.key.clone())
         .or_insert_with(|| Arc::new(candidate))
-        .clone()
+        .clone();
+    drop(map);
+    if inserted && let Some(g) = base.graphics.as_deref() {
+        super::known::note_quad(&entry.key, &base.shaders, g);
+    }
+    entry
 }
 
 /// Like [`ready`], without blocking the calling thread: queues `p` on a worker

@@ -51,4 +51,12 @@
 //! records written at view creation (11 SALU branch-free `record_carried`), and
 //! branch-free direct `word3 & RECORD_SLOTS` resolution in `record_slot` backed by
 //! L1-buffered `records::round` / `init_heap_copy` / `beside`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 7;
+//! 8: (discarded local Stage 5 cache key; skipped to avoid colliding with
+//! on-disk Stage 5 pipelines).
+//! 9: Stage 6 zero-SALU descriptor resolution: CPU-remapped `RootType::Table` and
+//! `USER_RECORDS` locators (`records_copied` restricted to `from_memory` pointers),
+//! compile-time 32-byte alignment in `fixed_locator` for GFX11 SMEM immediate
+//! offset folding, and pre-validated card slots in `heap_copy`/`aside`/`uav_aside`
+//! (`record_slot` = 1× `s_buffer_load_dword` / 0 SALU; `record_carried` = 1×
+//! `s_buffer_load_dwordx4` / 0 SALU for SRVs and CBVs, 1 SALU for UAVs).
+pub const FORK_TRANSLATOR_REVISION: u32 = 9;

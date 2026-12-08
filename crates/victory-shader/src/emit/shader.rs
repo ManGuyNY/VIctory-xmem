@@ -277,6 +277,7 @@ thread_local! {
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RECORDS_COPY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -312,6 +313,10 @@ pub fn set_records_copy(on: bool) {
 
 /// Whether records are read through the copy row ([`set_records_copy`]).
 pub fn records_copy() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RECORDS_COPY_HERE.get() {
+        return on;
+    }
     RECORDS_COPY.load(std::sync::atomic::Ordering::Relaxed)
 }
 

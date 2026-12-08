@@ -112,6 +112,11 @@ fn adopt_now(start: u64, count: u32) -> bool {
     true
 }
 
+/// Whether `start` is currently the adopted shader-visible view heap.
+pub(crate) fn is_adopted(start: u64) -> bool {
+    MARKS.len.load(Acquire) != 0 && MARKS.start.load(Acquire) == start
+}
+
 /// The heap at `start` goes: nothing more is marked for it.
 pub(crate) fn let_go(start: u64) {
     let mut adopted = ADOPTED.write().unwrap_or_else(|e| e.into_inner());

@@ -1840,7 +1840,7 @@ impl State {
                     match handle.checked_sub(space).filter(|&at| at < 0xE000_0000) {
                         Some(direct) => {
                             crate::records::count(crate::records::UNPLANNED, 1);
-                            direct as u32
+                            crate::records::remap_locator(*handle, direct as u32)
                         }
                         None => 0,
                     }
@@ -1892,10 +1892,13 @@ impl State {
         if kind == victory_shader::emit::USER_RECORDS {
             return match self.heaps[0] {
                 0 => 0,
-                h => crate::descriptor::heap(h as This)
-                    .start
-                    .wrapping_sub(u64::from(victory_shader::emit::RECORDS_SPACE))
-                    as u32,
+                h => {
+                    let start = crate::descriptor::heap(h as This).start;
+                    let direct = start
+                        .wrapping_sub(u64::from(victory_shader::emit::RECORDS_SPACE))
+                        as u32;
+                    crate::records::remap_locator(start, direct)
+                }
             };
         }
         if kind == victory_shader::emit::USER_VIEW_HEAP_START
@@ -2314,6 +2317,7 @@ impl State {
             self.walls_census(p, compute);
         }
         let canon = crate::records::canon();
+        crate::records::ensure_heap_copy();
         {
             static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
             let frame = crate::frame::current();
@@ -3062,14 +3066,42 @@ impl State {
             let len = u64::from(group.max_dword) * 4 + 32;
             crate::um::lazy::want(table as usize, len as usize, crate::um::lazy::Who::Table);
             // A table in the view heap that has a copy on the card is read
-            // there: its pages in title memory are not the card's to heat.
-            if !crate::records::in_copy(table, len) {
+            // there: its pages in title memory are not the card's to heat, and
+            // we pass the `heap_copy` locator straight to the shader so it
+            // needs zero per-descriptor remap SALU. When `copy_wanted()` is on,
+            // any table outside `heap_copy` is copied into `aside` so every
+            // GPU-read slot holds pre-validated card records.
+            if crate::records::in_copy(table, len) {
+                let remapped = crate::records::remap_locator(table, direct as u32);
+                made.push((
+                    group.slot,
+                    self.scan(list, c, group, table, remapped, false, compute),
+                ));
+            } else if crate::records::copy_wanted() {
+                let n = group.max_dword / 8 + 1;
+                if self.heap_of(table).is_some_and(|h| {
+                    h.index(table)
+                        .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
+                }) && let Some(copy) = self.beside(list, table, n, &[])
+                {
+                    made.push((
+                        group.slot,
+                        self.scan(list, c, group, table, copy, true, compute),
+                    ));
+                    continue;
+                }
                 crate::um::heat(table, len, crate::um::Reader::Table);
+                made.push((
+                    group.slot,
+                    self.scan(list, c, group, table, direct as u32, false, compute),
+                ));
+            } else {
+                crate::um::heat(table, len, crate::um::Reader::Table);
+                made.push((
+                    group.slot,
+                    self.scan(list, c, group, table, direct as u32, false, compute),
+                ));
             }
-            made.push((
-                group.slot,
-                self.scan(list, c, group, table, direct as u32, false, compute),
-            ));
         }
         made
     }
@@ -3314,7 +3346,7 @@ impl State {
                 crate::descriptor::constant_record(copy, len as u32)
                     .map(|words| (words, copy, len as u32))
             });
-            let words = match moved {
+            let mut words = match moved {
                 Some(([first, second], copy, len)) => {
                     let (tail, high) =
                         victory_shader::emit::record_range_words(first, second, copy, len);
@@ -3331,6 +3363,7 @@ impl State {
                 }
                 None => [0; 8],
             };
+            crate::records::encode_slot(&mut words, 0);
             unsafe { record.write(words) };
         }
         Some((to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32)

@@ -4857,5 +4857,49 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
     - Baseline `034239`: `lum_mean=81.3`, `p5/p50/p95 = 51.5 / 62.8 / 196.8`, `magenta=0.0000%`, `cyan=0.0000%`, `black=0.0000%`, `white=0.0106%`.
     - Stage 4 `062013`: `lum_mean=97.3`, `p5/p50/p95 = 21.6 / 85.6 / 201.9`, `magenta=0.0000%`, `cyan=0.0000%`, `black=0.0000%`, `white=0.0155%`.
     - Stage 5 `070003`: `lum_mean=82.0`, `p5/p50/p95 = 25.9 / 72.9 / 178.1`, `magenta=0.0000%`, `cyan=0.0000%`, `black=0.0000%`, `white=0.0004%`.
-- **Verdict:** Archived to `docs/tried/perf-cont-stage5-mesh-dynamic-counts-cull-prim.patch` and cleanly reverted back to Stage 4 (`FORK_TRANSLATOR_REVISION = 7`, reusing Stage 4's warm pipeline cache folder `ecade13ad7311731`; future translator revisions skip `8` and start at `9`). Next up: **Stage 6 (Zero-rewarm CPU + 1%-Low + Async Compute wave)**!
+- **Verdict:** Archived to `docs/tried/perf-cont-stage5-mesh-dynamic-counts-cull-prim.patch` and cleanly reverted back to Stage 4 (`FORK_TRANSLATOR_REVISION = 7`, reusing Stage 4's warm pipeline cache folder `ecade13ad7311731`; future translator revisions skip `8` and start at `9`). Next up: **Stage 6 (Zero-SALU Pre-Validated Card Records, CPU-Remapped Table/Heap Locators, Parallel `records::round`, & Quad-Mask Pipeline Warming)**!
+
+### Stage 6 (Kept — Zero-SALU Pre-Validated Card Records, CPU-Remapped Locators, Parallel `records::round`, & Quad-Mask Warming)
+- **What changed (`FORK_TRANSLATOR_REVISION` `7 -> 9` [skipping discarded Stage 5 `8`], full `shaders` + `warm`):**
+  1. **CPU-remapped `RootType::Table` and `USER_RECORDS` locators + compile-time 32-byte alignment (`lower.rs`, `draw.rs`, `records.rs`, `port_descriptors.rs`):**
+     - `records::ensure_heap_copy()` creates `heap_copy` before draw #1 and exposes `COPY_TO` via `records::remap_locator()`. `draw.rs` remaps `record_tables`, `user_value`, and `USER_RECORDS` once on the CPU (and routes any rare `!in_copy` table via `beside`), so shaders restrict `records_copied` strictly to `from_memory` pointers loaded from title buffers.
+     - `fixed_locator` clears the low 5 bits of its constant offset at compile time (`(a.offset + 4 * first) & !31`), dropping runtime `& !31` (`s_bfe_u32` + `s_lshl_b32`) and eliminating the per-descriptor 7-SALU `records_copied` chain and entry `RECORDS_COPY_ROW` stall across ~99% of shaders.
+  2. **Pre-validated card slots in `heap_copy` / `aside` / `uav_aside` (`records.rs::encode_card_slot`, `lower.rs::record_slot` + `record_carried` + `record_handle`, `draw.rs::beside`):**
+     - Words 0..2 (`VIEW_TAG`, `first`, `second`) stay untouched so `record_range` (`view_address`, `heap_view_address`, `slot_word`, RT TLAS) is 100% preserved.
+     - Word 3 holds the pre-validated, pre-clamped live canonical slot (`0` if invalid/not-viewed), slashing `record_slot` from 2× `s_buffer_load_dword` + 6 SALU (incl. 4-cycle `s_mul_i32`) + heap clamp to **1× `s_buffer_load_dword` + 0 SALU**.
+     - Words 4..6 hold pre-validated `[base, len, records_base + chunk]` (`[0, 0, records_base]` if invalid), slashing `record_carried` from `s_buffer_load_dwordx8` (8 SGPRs) + 14 SALU to **1× `s_buffer_load_dwordx4` (`mask=7`, 3 live SGPRs) + 0 SALU for SRVs/CBVs** (1 `s_add +64` for UAVs).
+  3. **Parallel `records::round` audit chunking + fast empty-slot skip (`records.rs::partition_runs`):** Splits runs `> 512` slots (such as the `8,192`-slot audit) into 512-slot sub-runs packed into `~1,024`-slot worker jobs while keeping tiny dirty rounds single-threaded, and skips `told_at_words` inline when `buf[k][0] != VIEW_TAG && cell == 0`.
+  4. **Quad-mask PSO recording, warming & early load (`pipeline/make.rs`, `pipeline/known.rs`, `pipeline.rs`):** Records `Pending::quad_of` variants in `known-pipelines.bin` with marker `2` (`quad_masked = true`), auto-seeds previously used quad-mask keys from `early-pipelines.txt` inside `known::seed_passes` (`521` discovered on first warm), warms them in `victory warm`, and starts early quad-mask variants during loading in `pipeline::hand_out`.
+- **Offline verification (`0` new warnings):**
+  - `isa_probe.exe` (`RADV_DEBUG=shaderstats,nocache`) across real game shaders vs. Stage 4:
+    - `ps_e06396004d18c51b`: SALU `346 -> 229` (`-33.8%`), SMEM `47 -> 40` (`-14.9%`), Latency `3,058 -> 2,762` (`-9.7%`), **Inverse Throughput `311 -> 196` (`-37.0%`)**; 5-descriptor block shrunk from 65 instructions to 10 (5 `s_add` + 5 claused SMEM loads).
+    - `ps_ade80bd3184e52df`: SALU `618 -> 410` (`-33.7%`), SMEM `90 -> 80` (`-11.1%`), **Inverse Throughput `632 -> 509` (`-19.5%`)**.
+    - `ms_9aff566ca0fa7c98`: SALU `2,470 -> 1,812` (`-26.6%`), SMEM `281 -> 251`, **Spilled SGPRs `37 -> 23` (`-37.8%`)**, Latency `20,806 -> 20,062`.
+    - `ms_b1a6d299fd26d0e6`: SALU `432 -> 322` (`-25.5%`), **Inverse Throughput `346 -> 263` (`-24.0%`)**.
+    - `ms_797816f4d7b5d9b7`: SALU `278 -> 224` (`-19.4%`), **Inverse Throughput `246 -> 199` (`-19.1%`)**.
+    - `cs_2da4beb386509b77`: SALU `293 -> 160` (`-45.4%`), SMEM `41 -> 29` (`-29.3%`), Latency `4,147 -> 3,773`.
+    - `cs_2c3592e9bbad543f` / `cs_5c6224a6bc3a4066` / `cs_559fb027c6d5b1db` / `cs_e30970f1727063fd`: SALU `-52.1% / -39.7% / -42.5% / -41.8%`.
+  - Tests: `victory-shader` **300/300 passed** (incl. new `records_copy_uses_prevalidated_slots_and_cpu_remapped_tables`), `victory-gpu` **435 passed / 5 of exact 6 known failed** (incl. new `encode_card_slot_*`, `partition_runs_*`, and `parse_distinguishes_*` tests), `um` card test **passed** (`24.14 s`).
+  - Cache warm: `./run.sh shaders` `25,694` shaders (`55 s`, `0` new failures); `./run.sh warm` discovered **`521` used quad-mask passes** and warmed **`99,855 / 99,855`** native pipelines (`388 s`, `0` bad/hung/refused, fingerprint `7e47048aefafa45d`).
+- **Measured 2-Min BuildWatch 1440p `downtown` Run (`20261208-073736-nort-buildwatch`, `play-bench-nort-buildwatch-stage6.log`, `samples-20261208-073736.csv`, exact 90 s window `06:39:16..06:40:46`):**
+
+| Metric (90 s measured, 1440p FSR 4 Quality, RT off) | Baseline `f31bd1a` (`034239`) | Stage 4 (`062013`) | **Stage 6 (`073736`)** | Delta vs. Baseline | Delta vs. Stage 4 |
+|---|---:|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `41.6 / 29.0 / 24.2` | `43.9 / 28.7 / 17.5` | **`46.5 / 30.6 / 25.1`** | **`+4.9 / +1.6 / +0.9`** | **`+2.6 / +1.9 / +7.6`** |
+| Bench `Lowest / Highest` (1 s FPS, frames) | `34.3 / 52.1` (`3,748`) | `35.6 / 67.0` (`3,956`) | **`36.4 / 66.8` (`4,188`)** | **`+2.1 / +14.7` (`+440 f`)** | **`+0.8 / -0.2` (`+232 f`)** |
+| Bench `p50 / p90 / p95 / p99 / longest` (ms) | `23.5 / — / — / 34.4 / 69.6` | `22.7 / — / — / 34.8 / 81.9` | **`21.5 / 26.0 / 27.5 / 32.7 / 57.5`** | **`-2.0 / — / — / -1.7 / -12.1`** | **`-1.2 / — / — / -2.1 / -24.4`** |
+| `analyze.py` `mean / med / worst-10%` (FPS) | `41.5 / 40.5 / 35.7` | `43.8 / 41.7 / 37.5` | **`46.2 / 44.3 / 39.0`** | **`+4.7 / +3.8 / +3.3`** | **`+2.4 / +2.6 / +1.5`** |
+| Clock-line `worst 1 s` (FPS / ms) | `33.9` (`29.52 ms`) | `35.7` (`28.03 ms`) | **`36.6` (`27.35 ms`)** | **`+2.7 FPS` (`-2.17 ms`)** | **`+0.9 FPS` (`-0.68 ms`)** |
+| `frame_ms / gpu_wait_ms / prep_ms / copy_ms` (ms) | `24.38 / 10.08 / 3.91 / 0.82` | `23.30 / 9.10 / 4.06 / 0.75` | **`22.11 / 8.35 / 3.65 / 0.71`** | **`-2.27 / -1.73 / -0.26 / -0.11`** | **`-1.19 / -0.75 / -0.41 / -0.04`** |
+| `draws/f` & `2–4k / 4–6k / 6–8k / 8–10k` (FPS) | `6,512` (`52.0 / 43.7 / 40.5 / 37.4`) | `6,802` (`59.4 / 45.9 / 42.1 / 38.2`) | **`6,246` (`62.5 / 44.6 / 43.9 / 39.0`)** | **`+10.5 / +0.9 / +3.4 / +1.6`** | **`+3.1 / -1.3 / +1.8 / +0.8`** |
+| Live pipeline misses (`total / in-window`) | `0 / 0` | `210 / 68` | **`0 / 0`** | `0` | **`-210 / -68`** |
+| Peak `VRAM / RAM` (GB) & Errors / Faults | `15.1 / 4.7` (`0 / 0`) | `15.1 / 4.7` (`0 / 0`) | **`15.2 / 4.4` (`0 / 0`)** | `-0.3 GB RAM`, clean | `-0.3 GB RAM`, clean |
+
+- **Additional telemetry (`06:39:16..06:40:46`):** `0` frames `>= 60 ms` (`2` frames `> 50 ms`: `57.5 ms` and `52.4 ms`), `0` clock gaps `> 1.4 s`, `0` slow/refused copies, `card busy = 99.7%` (`sysfs gpu_busy = 97.7%`, `sclk = 2,741 MHz`, `power = 182 W`), `picked_textures` `longest_touch_wait_ms / settle / page_move = 0.00 / 0.00 / 0.00 ms`, `longest_print_parts_ms` max `4.34 ms` (mean `2.28 ms`), `texture_late` window means: `written_to_shown = 12.16 ms`, `new_texture = 33.47 ms`, `sharper_level = 33.54 ms`, `away_to_upload = 130.74 ms`. Direct visual inspection of `20261208-073736-nort-buildwatch/screenshot.png` confirmed spotless visuals.
+- **Expectation vs. measured:**
+  - Average FPS (`46.5` vs expected `45.5–47.0`), `0` pipeline misses (expected `0`), and `0.1% low` (`25.1` vs expected `24–28`) hit right on target.
+  - `1% low` (`30.6` vs expected `31.5–33.0`) rose `+1.9 FPS` over Stage 4 (`+1.6` over Baseline), with the remaining `p99 = 32.7 ms` tail now pure heavy-downtown GPU load (`9,000–9,791` draws/f at `99.7%` GPU busy, `0` frames `>= 60 ms`).
+  - `heaps' records` lane wait fell from `1.74–2.27 ms` to `1.05–1.59 ms` (still `> 0.7 ms` because `~220k–270k` title slots/f arrive across `~10` rounds/f, not just the `8,192`-slot audit).
+- **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Now at **`46.5 FPS` avg** (just `0.1 FPS` shy of `46.6`) and **`30.6 FPS` 1% low** (`1.4 FPS` shy of `32.0`)!
+
 

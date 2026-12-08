@@ -982,12 +982,16 @@ pub(crate) fn round(required: bool) {
             sweep += count.div_ceil(AUDIT) + 1;
         }
         all += runs.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
-        const A_JOB: usize = 64;
+        let records_base = victory_shader::emit::records();
+        let slot_limit = victory_shader::emit::view_heap_limit();
+        let carry_ranges = victory_shader::emit::records_carry_ranges();
+        let (split, jobs) = partition_runs(&runs, count, 512, 1024);
         const CHUNK: usize = 64;
-        crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
+        crate::jobs::each_view(true, jobs.len(), &|n| {
             let (mut moved, mut stood) = (0u64, 0u64);
             let mut buf = [[0u32; 8]; CHUNK];
-            for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
+            let (j_start, j_end) = jobs[n];
+            for &(first, len) in &split[j_start..j_end] {
                 let end = (first + len).min(count);
                 if let Some(at) = copy {
                     let mut pos = first;
@@ -1000,18 +1004,36 @@ pub(crate) fn round(required: bool) {
                         unsafe {
                             copy_slots((start as usize) + off, buf.as_mut_ptr() as usize, bytes)
                         };
-                        // 2. Resolve & refcount in L1 RAM (zero WC ReBAR writes interleaved with atomics).
+                        // 2. Resolve, refcount & pre-validate card slots in L1 RAM
+                        //    (zero WC ReBAR writes interleaved with atomics).
                         for k in 0..batch {
                             let index = pos as usize + k;
-                            if let Some(cell) = cells.get(index) {
-                                let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
-                                let (resolved, m, s) = told_at_words(c, cell, &head);
-                                moved += m;
-                                stood += s;
-                                if viewed(&head) {
-                                    buf[k][3] = (buf[k][3] & !SLOT) | (resolved & SLOT);
+                            let resolved = if let Some(cell) = cells.get(index) {
+                                if buf[k][0] != VIEW_TAG {
+                                    if cell.load(Relaxed) != 0 {
+                                        let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
+                                        let (_, m, s) = told_at_words(c, cell, &head);
+                                        moved += m;
+                                        stood += s;
+                                    }
+                                    0
+                                } else {
+                                    let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
+                                    let (resolved, m, s) = told_at_words(c, cell, &head);
+                                    moved += m;
+                                    stood += s;
+                                    resolved
                                 }
-                            }
+                            } else {
+                                0
+                            };
+                            encode_card_slot(
+                                &mut buf[k],
+                                resolved,
+                                records_base,
+                                slot_limit,
+                                carry_ranges,
+                            );
                         }
                         // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
                         // SAFETY: `at + off` spans `bytes` inside `heap_copy` and does not overlap `buf`.
@@ -1077,8 +1099,101 @@ fn push_non_overlapping(runs: &mut Vec<(u32, u32)>, first: u32, len: u32) {
     }
 }
 
+/// Splits long runs (such as the 8,192-slot periodic audit) into sub-runs of at
+/// most `max_run` slots and packs them into worker jobs of roughly `target_job`
+/// slots so small dirty rounds run inline on 1 thread while audit rounds fan out
+/// across CPU cores.
+fn partition_runs(
+    runs: &[(u32, u32)],
+    count: u32,
+    max_run: u32,
+    target_job: u32,
+) -> (Vec<(u32, u32)>, Vec<(usize, usize)>) {
+    let mut split = Vec::with_capacity(runs.len() + 16);
+    for &(first, len) in runs {
+        let end = first.saturating_add(len).min(count);
+        let mut pos = first;
+        while pos < end {
+            let step = (end - pos).min(max_run);
+            split.push((pos, step));
+            pos += step;
+        }
+    }
+    let mut jobs = Vec::new();
+    let mut i = 0;
+    while i < split.len() {
+        let start = i;
+        let mut slots = 0u32;
+        while i < split.len() && (i == start || slots + split[i].1 <= target_job) {
+            slots = slots.saturating_add(split[i].1);
+            i += 1;
+        }
+        jobs.push((start, i));
+    }
+    (split, jobs)
+}
+
+/// Encodes a 32-byte title record slot in-place for GPU consumption when
+/// `copy_wanted()` is active:
+/// - `words[0..3]` stay untouched (`VIEW_TAG`, `first`, `second`) so
+///   `record_range` (`view_address`, `slot_word`, RT TLAS) works unchanged.
+/// - `words[3]` holds the pre-validated, pre-clamped live canonical view slot
+///   (`0` if invalid or not a texture/typed-buffer view), allowing shaders to
+///   resolve `record_slot` in ONE `s_buffer_load_dword` with zero SALU.
+/// - `words[4..7]` (when `carry_ranges` is true) hold the pre-validated
+///   `[base, len, records_base + chunk]` (`[0, 0, records_base]` if not a valid
+///   carried buffer range), allowing shaders to resolve `record_carried` in ONE
+///   `s_buffer_load_dwordx4` with zero validation SALU.
+#[inline]
+pub(crate) fn encode_card_slot(
+    words: &mut [u32; 8],
+    resolved: u32,
+    records_base: u32,
+    slot_limit: u32,
+    carry_ranges: bool,
+) {
+    use victory_shader::emit::{RECORD_RANGE_MARK, RECORDS_CHUNKS};
+    let head_ok = words[0] == VIEW_TAG;
+    let is_viewed = head_ok && (words[3] & BUFFER == 0 || words[3] & SLOT != 0);
+    let slot = if is_viewed {
+        let s = resolved & SLOT;
+        if slot_limit != 0 { s.min(slot_limit) } else { s }
+    } else {
+        0
+    };
+    words[3] = slot;
+    if carry_ranges {
+        let check_mask = !(RECORDS_CHUNKS - 1);
+        let range_ok = head_ok
+            && ((words[6] ^ words[1]) & check_mask) == 0
+            && (words[7] ^ words[2]) == RECORD_RANGE_MARK;
+        if range_ok {
+            words[6] = records_base + (words[6] & (RECORDS_CHUNKS - 1));
+        } else {
+            words[4] = 0;
+            words[5] = 0;
+            words[6] = records_base;
+        }
+    }
+}
+
+/// Encodes one standalone card slot (e.g. an uncovered buffer copied by `beside`)
+/// when `copy_wanted()` is active.
+#[inline]
+pub(crate) fn encode_slot(words: &mut [u32; 8], resolved: u32) {
+    if copy_wanted() {
+        encode_card_slot(
+            words,
+            resolved,
+            victory_shader::emit::records(),
+            victory_shader::emit::view_heap_limit(),
+            victory_shader::emit::records_carry_ranges(),
+        );
+    }
+}
+
 /// Copies `bytes` of view records (32-byte slots) from `from` to `to`, resolving
-/// any viewed slot's live canonical slot into word 3 via an L1-resident chunk
+/// and pre-validating every slot into the card layout via an L1-resident chunk
 /// buffer before blasting to `to` (preserving ReBAR write-combining).
 ///
 /// # Safety
@@ -1086,6 +1201,10 @@ fn push_non_overlapping(runs: &mut Vec<(u32, u32)>, first: u32, len: u32) {
 pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
     const CHUNK: usize = 64;
     let c = canon();
+    let prevalidate = copy_wanted();
+    let records_base = victory_shader::emit::records();
+    let slot_limit = victory_shader::emit::view_heap_limit();
+    let carry_ranges = victory_shader::emit::records_carry_ranges();
     let total = bytes / 32;
     let mut buf = [[0u32; 8]; CHUNK];
     let mut pos = 0usize;
@@ -1097,8 +1216,14 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
         unsafe { copy_slots(from + off, buf.as_mut_ptr() as usize, chunk_bytes) };
         for slot_words in &mut buf[..batch] {
             let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
-            if viewed(&head) {
-                let resolved = resolve(c, &head);
+            let resolved = if viewed(&head) {
+                resolve(c, &head)
+            } else {
+                0
+            };
+            if prevalidate {
+                encode_card_slot(slot_words, resolved, records_base, slot_limit, carry_ranges);
+            } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
         }
@@ -1161,18 +1286,50 @@ struct HeapCopy {
 
 static HEAP_COPY: Mutex<Option<HeapCopy>> = Mutex::new(None);
 
-/// The title's view heap the copy holds, for [`in_copy`]: its start and its
-/// bytes (0: none).
+/// The title's view heap the copy holds, for [`in_copy`] and [`remap_locator`]:
+/// its start and its bytes (0: none), plus the copy's first 32-bit locator.
 static COPY_OF: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static COPY_TO: AtomicU32 = AtomicU32::new(0);
+
+/// Ensures the card copy of the adopted title view heap exists before the
+/// first draw encodes a table or heap locator into shader root constants.
+pub(crate) fn ensure_heap_copy() {
+    if COPY_OF[1].load(Acquire) != 0 || !copy_wanted() {
+        return;
+    }
+    let c = canon();
+    crate::descriptor::title_view_heaps(|heap| {
+        if crate::port_descriptors::is_adopted(heap.start) {
+            let _ = heap_copy(c, heap.start, heap.count(), &heap.named);
+        }
+    });
+}
 
 /// Whether the card reads the records of `[at, at + len)` in the copy on the
-/// card and not in title memory: as the shaders decide it, record by record
-/// (`records_copied` in `victory_shader::emit::lower`).
+/// card and not in title memory.
 pub(crate) fn in_copy(at: u64, len: u64) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let (start, bytes) = (COPY_OF[0].load(Relaxed), COPY_OF[1].load(Relaxed));
-    at >= start && at + len <= start + bytes
+    let bytes = COPY_OF[1].load(Acquire);
+    if bytes == 0 {
+        return false;
+    }
+    let start = COPY_OF[0].load(Relaxed);
+    at >= start && at.saturating_add(len) <= start.saturating_add(bytes)
+}
+
+/// Remaps a title view-heap address into its `heap_copy` 32-bit locator on
+/// the CPU so shaders can load descriptors directly with zero per-descriptor
+/// remap SALU; returns `direct` unchanged when outside `heap_copy`.
+#[inline]
+pub(crate) fn remap_locator(at: u64, direct: u32) -> u32 {
+    let bytes = COPY_OF[1].load(Acquire);
+    if bytes != 0 {
+        let start = COPY_OF[0].load(Relaxed);
+        if at >= start && at < start.saturating_add(bytes) {
+            return COPY_TO.load(Relaxed).wrapping_add((at - start) as u32);
+        }
+    }
+    direct
 }
 
 /// Where the copy of the heap at `start` of `count` records is: made, filled
@@ -1216,8 +1373,11 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
     };
     let to = locator(at as u64)?;
     crate::um::mirror_at(at as u64, bytes as u64)?;
-    // Initial fill: resolve & refcount every pre-existing viewed slot in L1
-    // 64-slot chunks so `heap_copy` has exact live `word3 & SLOT` from frame 0.
+    // Initial fill: resolve, refcount & pre-validate every slot in L1 64-slot
+    // chunks so `heap_copy` holds exact card-encoded records from draw 0.
+    let records_base = victory_shader::emit::records();
+    let slot_limit = victory_shader::emit::view_heap_limit();
+    let carry_ranges = victory_shader::emit::records_carry_ranges();
     const CHUNK: usize = 64;
     let mut buf = [[0u32; 8]; CHUNK];
     let mut pos = 0u32;
@@ -1229,13 +1389,25 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
         unsafe { copy_slots(start as usize + off, buf.as_mut_ptr() as usize, chunk_bytes) };
         for k in 0..batch {
             let index = pos as usize + k;
-            if let Some(cell) = cells.get(index) {
+            let resolved = if buf[k][0] == VIEW_TAG
+                && let Some(cell) = cells.get(index)
+            {
                 let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
                 if viewed(&head) {
-                    let (resolved, _, _) = told_at_words(c, cell, &head);
-                    buf[k][3] = (buf[k][3] & !SLOT) | (resolved & SLOT);
+                    told_at_words(c, cell, &head).0
+                } else {
+                    0
                 }
-            }
+            } else {
+                0
+            };
+            encode_card_slot(
+                &mut buf[k],
+                resolved,
+                records_base,
+                slot_limit,
+                carry_ranges,
+            );
         }
         unsafe { copy_slots(buf.as_ptr() as usize, at + off, chunk_bytes) };
         pos += batch as u32;
@@ -1256,9 +1428,10 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
         start,
         bytes,
     });
-    COPY_OF[1].store(0, std::sync::atomic::Ordering::Relaxed);
-    COPY_OF[0].store(start, std::sync::atomic::Ordering::Relaxed);
-    COPY_OF[1].store(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    COPY_OF[1].store(0, Release);
+    COPY_OF[0].store(start, Relaxed);
+    COPY_TO.store(to, Relaxed);
+    COPY_OF[1].store(bytes as u64, Release);
     Some(at)
 }
 
@@ -1273,7 +1446,7 @@ pub(crate) fn heap_gone(start: u64) {
         // SAFETY: the table's row past its entries and shapes.
         unsafe { ((row.data + ROWS * ROW) as *mut [u32; 4]).write_volatile([0; 4]) };
         c.start = 0;
-        COPY_OF[1].store(0, std::sync::atomic::Ordering::Relaxed);
+        COPY_OF[1].store(0, Release);
     }
 }
 
@@ -1428,5 +1601,87 @@ mod tests {
         let mut runs = vec![(5, 7), (15, 2), (25, 4)];
         push_non_overlapping(&mut runs, 10, 10);
         assert_eq!(runs, vec![(5, 7), (15, 2), (25, 4), (12, 3), (17, 3)]);
+    }
+
+    #[test]
+    fn partition_runs_splits_audit_and_keeps_small_rounds_single_job() {
+        let (split, jobs) = partition_runs(&[(10, 4), (50, 12)], 1000, 512, 1024);
+        assert_eq!(split, vec![(10, 4), (50, 12)]);
+        assert_eq!(jobs, vec![(0, 2)]);
+
+        let (split, jobs) = partition_runs(&[(0, 8192)], 100_000, 512, 1024);
+        assert_eq!(split.len(), 16);
+        assert_eq!(jobs.len(), 8);
+        assert_eq!(split.iter().map(|&(_, n)| n).sum::<u32>(), 8192);
+    }
+
+    #[test]
+    fn encode_card_slot_prevalidates_textures_buffers_typed_and_invalid() {
+        use victory_shader::emit::{RECORD_RANGE_MARK, record_range_words};
+        let records_base = 2_097_021;
+        let limit = 2_097_151;
+
+        // 1. Valid texture: word3 = clamped resolved slot, words 4..6 zeroed to null range.
+        let mut tex = [VIEW_TAG, 10, 20, 99, 0x111, 0x222, 0x333, 0x444];
+        encode_card_slot(&mut tex, 42, records_base, limit, true);
+        assert_eq!(&tex[..4], &[VIEW_TAG, 10, 20, 42]);
+        assert_eq!(&tex[4..7], &[0, 0, records_base]);
+
+        // 2. Valid untyped raw/CBV buffer: word3 = 0, words 4..6 = [base, len, records_base + chunk].
+        let (first, second) = (0x1234_5600, 0xABCD_0001);
+        let start = 0x2_1000_0080u64;
+        let (tail, high) = record_range_words(first, second, start, 512);
+        let mut buf = [
+            VIEW_TAG,
+            first,
+            second,
+            BUFFER | high,
+            tail[0],
+            tail[1],
+            tail[2],
+            tail[3],
+        ];
+        encode_card_slot(&mut buf, 777, records_base, limit, true);
+        assert_eq!(buf[3], 0);
+        assert_eq!(buf[4], tail[0]);
+        assert_eq!(buf[5], 512);
+        assert_eq!(buf[6], records_base + (tail[2] & 63));
+
+        // 3. Valid typed buffer (both viewed AND carried range): keeps both!
+        let mut typed = [
+            VIEW_TAG,
+            first,
+            second,
+            BUFFER | high | 55,
+            tail[0],
+            tail[1],
+            tail[2],
+            tail[3],
+        ];
+        encode_card_slot(&mut typed, 88, records_base, limit, true);
+        assert_eq!(typed[3], 88);
+        assert_eq!(typed[4], tail[0]);
+        assert_eq!(typed[5], 512);
+        assert_eq!(typed[6], records_base + (tail[2] & 63));
+
+        // 4. Empty / zero / torn slot: word3 = 0, words 4..6 = [0, 0, records_base].
+        let mut empty = [0u32; 8];
+        encode_card_slot(&mut empty, 99, records_base, limit, true);
+        assert_eq!(empty[3], 0);
+        assert_eq!(&empty[4..7], &[0, 0, records_base]);
+
+        let mut torn = [
+            VIEW_TAG,
+            first,
+            second,
+            BUFFER | high,
+            tail[0],
+            512,
+            tail[2],
+            second ^ RECORD_RANGE_MARK ^ 1,
+        ];
+        encode_card_slot(&mut torn, 0, records_base, limit, true);
+        assert_eq!(torn[3], 0);
+        assert_eq!(&torn[4..7], &[0, 0, records_base]);
     }
 }
