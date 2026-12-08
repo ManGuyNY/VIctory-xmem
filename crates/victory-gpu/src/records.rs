@@ -20,7 +20,7 @@ const ROWS: usize =
     (victory_shader::emit::RECORDS_ENTRIES + victory_shader::emit::RECORDS_SHAPES) as usize;
 const SHARDS: usize = 64;
 const PLACED_SHARDS: usize = 16;
-const AUDIT: u32 = 8192;
+const AUDIT: u32 = 2048;
 const LONG: u32 = 64;
 const BUSY: u32 = 1 << 30;
 const SIDE: usize = 64 << 20;

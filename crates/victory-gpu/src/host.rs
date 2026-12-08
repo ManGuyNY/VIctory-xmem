@@ -495,11 +495,38 @@ fn land_should_drain(remaining: usize, landed_frame: u64, current_frame: u64) ->
             && current_frame.saturating_sub(landed_frame) >= BURY_LAG_FRAMES)
 }
 
+/// Background dropper for retired D3D12 resources (`bury`): keeps 2,000-6,400
+/// texture destruction bursts from `victory-sweep` off the relay thread so
+/// `FINISHED`, title fence wakes, and present pacing never stall.
+fn burier() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, u64, Retired)>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<(u64, u64, Retired)>>>> =
+        OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, u64, Retired)>>(64);
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                // SAFETY: plain priority call on our own background thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_ready`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let frame = crate::frame::current();
+    let tx = burier();
     for part in &RETIRED {
         let done: Vec<(u64, u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,7 +539,15 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        if let Some(tx) = tx {
+            if let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) =
+                tx.try_send(done)
+            {
+                drop(batch);
+            }
+        } else {
+            drop(done);
+        }
     }
 }
 

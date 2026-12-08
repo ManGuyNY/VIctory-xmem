@@ -777,31 +777,36 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
-        let mut p = self.screen.pop_front();
+    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
+        let mut urgent = false;
+        let mut p = self.screen.pop_front().inspect(|_| urgent = true);
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| {
-                let pos = super::library::position();
-                let quick = self.early.next_key(pos);
-                let slow = (self.slow_now < slow_limit)
-                    .then(|| self.slow.next_key(pos))
-                    .flatten();
-                let priority = |k: (u32, u64)| (k.0 == u32::MAX, k.0 < pos, k.0);
-                if let Some(k) = slow
-                    && quick.is_none_or(|q| priority(k) < priority(q))
-                {
-                    let p = self.slow.entries.remove(&k)?;
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
-                    Some(p)
-                } else {
-                    self.early.entries.remove(&quick?)
-                }
-            });
+            p = self
+                .requested
+                .pop_front()
+                .inspect(|_| urgent = true)
+                .or_else(|| {
+                    let pos = super::library::position();
+                    let quick = self.early.next_key(pos);
+                    let slow = (self.slow_now < slow_limit)
+                        .then(|| self.slow.next_key(pos))
+                        .flatten();
+                    let priority = |k: (u32, u64)| (k.0 == u32::MAX, k.0 < pos, k.0);
+                    if let Some(k) = slow
+                        && quick.is_none_or(|q| priority(k) < priority(q))
+                    {
+                        let p = self.slow.entries.remove(&k)?;
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                        Some(p)
+                    } else {
+                        self.early.entries.remove(&quick?)
+                    }
+                });
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, urgent))
     }
 }
 
@@ -837,11 +842,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, SLOW_LIMIT) {
-            return p;
+        if let Some(item) = queue.pop(screens_only, SLOW_LIMIT) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -884,18 +889,34 @@ fn spawn_worker(screens_only: bool) -> bool {
             // Below the title's own threads (loading, recording),
             // and the streaming one, which is below normal itself.
             let lowest = !screens_only;
+            let base_priority = if lowest {
+                windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST
+            } else {
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            };
+            let mut boosted = false;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest {
-                    THREAD_PRIORITY_LOWEST
-                } else {
-                    THREAD_PRIORITY_BELOW_NORMAL
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                let _ = SetThreadPriority(GetCurrentThread(), base_priority);
             }
             loop {
-                let p = next(screens_only);
+                let (p, urgent) = next(screens_only);
+                if urgent != boosted {
+                    boosted = urgent;
+                    // SAFETY: plain priority update on our own thread so a
+                    // draw-blocking `REQUESTED` restore/compile is not starved
+                    // at `LOWEST` behind recording threads.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let prio = if boosted {
+                            THREAD_PRIORITY_NORMAL
+                        } else {
+                            base_priority
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), prio);
+                    }
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
@@ -1004,10 +1025,13 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &requested) && urgent);
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &promoted) && urgent);
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &earlier) && !urgent);
         assert!(queue.pop(false, 1).is_none());
     }
 
@@ -1022,15 +1046,19 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &quick) && !urgent);
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &long) && !urgent);
         assert!(queue.pop(false, 1).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &asked) && urgent);
         assert!(!asked.was_slow.load(Ordering::Relaxed));
         assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &longer) && !urgent);
         assert!(queue.pop(false, 1).is_none());
     }
 
@@ -1047,8 +1075,10 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
+        let (p, urgent) = queue.pop(true, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &screen) && urgent);
         assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        let (p, urgent) = queue.pop(false, 1).unwrap();
+        assert!(Arc::ptr_eq(&p, &world) && urgent);
     }
 }
