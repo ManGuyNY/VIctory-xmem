@@ -553,8 +553,11 @@ pub(crate) fn lock_waits(frames: f64) -> String {
 /// Taken before the journal's lock, never under it.
 static ASKING: (Mutex<Vec<(usize, usize)>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
 
-/// Pages `[first, last)` held in [`ASKING`] until dropped.
-struct Asking(usize, usize);
+/// Page ranges held in [`ASKING`] until dropped.
+enum Asking {
+    Single(usize, usize),
+    Many(Vec<(usize, usize)>),
+}
 
 impl Asking {
     fn hold(first: usize, last: usize) -> Asking {
@@ -569,10 +572,36 @@ impl Asking {
             });
         }
         held.push((first, last));
-        Asking(first, last)
+        Asking::Single(first, last)
     }
 
-    /// Everything: an asking for a whole submission.
+    /// Holds every page interval in `spans` simultaneously without blocking
+    /// unrelated ranges (e.g., background texture refreshes on disjoint pools).
+    fn hold_many(spans: Vec<(usize, usize)>) -> Asking {
+        if spans.len() == 1 {
+            return Asking::hold(spans[0].0, spans[0].1);
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        let overlaps = |h: &[(usize, usize)]| {
+            spans
+                .iter()
+                .any(|&(first, last)| h.iter().any(|&(a, b)| a < last && first < b))
+        };
+        if overlaps(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while overlaps(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&spans);
+        Asking::Many(spans)
+    }
+
+    /// Everything: an asking covering the entire address space.
+    #[cfg(test)]
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
     }
@@ -581,8 +610,19 @@ impl Asking {
 impl Drop for Asking {
     fn drop(&mut self) {
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = held.iter().position(|&r| r == (self.0, self.1)) {
-            held.swap_remove(i);
+        match self {
+            &mut Asking::Single(first, last) => {
+                if let Some(i) = held.iter().position(|&r| r == (first, last)) {
+                    held.swap_remove(i);
+                }
+            }
+            Asking::Many(spans) => {
+                for &span in spans.iter() {
+                    if let Some(i) = held.iter().position(|&r| r == span) {
+                        held.swap_remove(i);
+                    }
+                }
+            }
         }
         drop(held);
         ASKING.1.notify_all();
@@ -672,7 +712,31 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     ask_ahead_held(ranges, false);
 }
 
-/// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
+/// Coalesces sorted page intervals into runs separated by at most `AHEAD_GAP`
+/// and capped at `AHEAD_MAX`, returning `(run_index_ranges, covering_page_spans)`.
+fn coalesce_runs(pieces: &[(usize, usize)]) -> (Vec<std::ops::Range<usize>>, Vec<(usize, usize)>) {
+    let mut runs = Vec::new();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push(i..k);
+        spans.push((first, last));
+        i = k;
+    }
+    (runs, spans)
+}
+
+/// [`ask_ahead`]; `held`: the caller already holds every range in `ASKING`.
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -690,24 +754,9 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let _all = (!held).then(Asking::hold_all);
+    let (runs, spans) = coalesce_runs(&pieces);
+    let _held = (!held).then(|| Asking::hold_many(spans));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push(i..k);
-        i = k;
-    }
     for (a, w) in (0..runs.len()).map(|r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
         ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
@@ -799,22 +848,71 @@ pub(crate) fn ask_ahead_done() {
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
-/// [`ask_once_end`].
+/// [`ask_once_end`]. Holds only the coalesced page spans actually queried so
+/// disjoint background texture refreshes (`texture pass` / `uploads ahead`)
+/// never block `victory-submit`.
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
-    let _all = Asking::hold_all();
-    ask_ahead_held(ranges, true);
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        spent.end();
+        return;
+    }
+    pieces.sort_unstable();
+    let (runs, spans) = coalesce_runs(&pieces);
+    let _held = Asking::hold_many(spans);
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    if pieces.len() >= 2 {
+        for run in &runs {
+            if run.len() >= 2 {
+                ask_run(&pieces[run.clone()], &mut asked, &mut written);
+            }
+        }
+    }
     spent.next("asking: the rest");
-    ask_rest(ranges);
+    let mut held_ahead = Ahead::new();
+    held_ahead.set(asked);
+    let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
+    for &(first, last) in &pieces {
+        if !held_ahead.holds(first, last)
+            && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b)
+        {
+            alone_ranges.push((first, last));
+        }
+    }
+    let mut ahead = held_ahead.take();
+    for &(first, last) in &alone_ranges {
+        #[cfg(feature = "diagnostics")]
+        let asking = crate::clock::Instant::now();
+        let found = kernel_written(first, last);
+        #[cfg(feature = "diagnostics")]
+        alone(
+            first * PAGE,
+            last * PAGE,
+            found.as_ref().map_or(0, Vec::len),
+            asking.elapsed(),
+        );
+        if let Some(pages) = found {
+            written.extend(pages);
+            ahead.push((first, last));
+        }
+    }
+    let now = note_shared(&written);
+    let mut j = journal_mut();
+    j.ahead_asked = now;
+    j.kept = !ahead.is_empty();
+    j.ahead.set(ahead);
     spent.end();
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
+/// asking stands (kept for targeted unit tests).
+#[cfg(test)]
 fn ask_rest(ranges: &[(usize, usize)]) {
     let mut ahead = {
         let mut j = journal_mut();
@@ -6006,5 +6104,29 @@ mod rearm_tests {
         drop(gp);
         assert!(!queued(va, va + 4096));
         crate::inplace::views_gone(va, PAGE);
+    }
+
+    #[test]
+    fn asking_hold_many_allows_disjoint_and_blocks_overlapping() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let a = Asking::hold_many(vec![(100, 110), (200, 210)]);
+        // Disjoint single and multi holds acquire immediately without blocking.
+        let b = Asking::hold(300, 310);
+        let c = Asking::hold_many(vec![(110, 120), (400, 405)]);
+        drop(b);
+        drop(c);
+
+        // An overlapping hold waits until `a` drops.
+        let entered = std::sync::Arc::new(AtomicBool::new(false));
+        let entered_t = entered.clone();
+        let t = std::thread::spawn(move || {
+            let _g = Asking::hold(205, 215);
+            entered_t.store(true, Ordering::Release);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(!entered.load(Ordering::Acquire));
+        drop(a);
+        t.join().unwrap();
+        assert!(entered.load(Ordering::Acquire));
     }
 }

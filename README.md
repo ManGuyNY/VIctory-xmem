@@ -657,6 +657,8 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: routes eligible placed-buffer copies through the compute copy shader instead of `CopyBufferRegion` to avoid transfer-queue / PFP synchronization overhead |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: restricts placed-copy source tracking to active bake sources rather than scanning every placed resource |
 | `VICTORY_THIN_PRIORITY=<n>` | Optional Win32 thread priority override for `list::thin` background translation workers |
+| `VICTORY_DSTORAGE_WORKERS=<n>` | Optional DirectStorage worker count override (`1..=64`; default `(logical / 4).clamp(2, 4)`, 4 on 16-thread CPUs) |
+| `VICTORY_DSTORAGE_PRIORITY=<n>` | Optional Win32 thread priority for DirectStorage workers (default `-2` / `THREAD_PRIORITY_LOWEST`, Wine `nice +6`) |
 | `VICTORY_LDS_BOUNDS=0` | On by default: bounds shader LDS accesses to the title's declared shared memory size (out-of-bounds reads return 0, writes and atomics are dropped), matching console hardware. Changes the shader cache key when disabled |
 | `VICTORY_HDR_CLAMP=0` | On by default: clamps 32-bit float pixel colour exports to `[-65024, 65024]` (largest finite `R11G11B10_FLOAT`) in addition to zeroing NaNs, preventing finite HDR spikes from overflowing FP16/R11G11B10 targets to `+Inf`. Changes the shader cache key when disabled |
 | `VICTORY_COMING_WAITS=0` | On by default: defers texture staging/uploads when DirectStorage is actively writing into overlapping 64 KiB pages, re-queuing the texture once the write finishes |

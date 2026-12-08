@@ -190,6 +190,11 @@ const SYNC_EARLY: std::time::Duration = std::time::Duration::from_millis(4);
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
     (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Lock-free mirror of `SYNC_ROUNDS.0.1` (`rounds done`) for the short
+/// bounded spin in [`SyncedHeaps::drop`].
+#[cfg(windows)]
+static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A round of the heaps' records ([`crate::records::round`]), asked for; done
 /// when it is dropped.
 #[cfg(windows)]
@@ -208,7 +213,10 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 struct Over;
                 impl Drop for Over {
                     fn drop(&mut self) {
-                        SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                        let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        r.1 += 1;
+                        SYNC_DONE.store(r.1, std::sync::atomic::Ordering::Release);
+                        drop(r);
                         SYNC_ROUNDS.1.notify_all();
                     }
                 }
@@ -361,6 +369,18 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let mine = self.0;
+        if SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) >= mine {
+            return;
+        }
+        let spin = crate::clock::Instant::now();
+        while SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) < mine
+            && spin.elapsed() < std::time::Duration::from_micros(100)
+        {
+            std::hint::spin_loop();
+        }
+        if SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) >= mine {
+            return;
+        }
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS

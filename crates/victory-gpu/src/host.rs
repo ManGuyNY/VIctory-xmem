@@ -8596,6 +8596,7 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .name("victory-meter".into())
             .spawn(move || {
+                crate::cores::set_background_priority(true);
                 for lines in from {
                     lines();
                 }

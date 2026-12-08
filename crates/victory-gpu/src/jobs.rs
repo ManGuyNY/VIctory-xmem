@@ -15,6 +15,8 @@ struct Pool {
     turn: Mutex<()>,
     /// Lock-free work index pulled by the caller and woken helpers.
     next: AtomicUsize,
+    /// Lock-free mirror of `state.running` for short bounded spins in `each`.
+    active: AtomicUsize,
     /// Set if the caller or any helper panics so remaining work stops promptly.
     stop: AtomicBool,
     threads: usize,
@@ -55,6 +57,7 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             next: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             threads,
         }));
@@ -86,6 +89,7 @@ impl Pool {
                 continue;
             }
             state.running += 1;
+            self.active.fetch_add(1, Ordering::Relaxed);
             drop(state);
             let mut panicked = false;
             let mut i = first;
@@ -105,6 +109,7 @@ impl Pool {
             }
             state = self.state();
             state.running -= 1;
+            self.active.fetch_sub(1, Ordering::Release);
             state.panicked |= panicked;
             if state.running == 0 {
                 self.idle.notify_all();
@@ -157,8 +162,18 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
-        while state.running > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.running > 0 {
+            drop(state);
+            let spin = crate::clock::Instant::now();
+            while self.active.load(Ordering::Acquire) > 0
+                && spin.elapsed() < std::time::Duration::from_micros(100)
+            {
+                std::hint::spin_loop();
+            }
+            state = self.state();
+            while state.running > 0 {
+                state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
         }
         let panicked = state.panicked;
         drop(state);
