@@ -6,6 +6,12 @@ Off by default, and nothing of it runs without `VICTORY_HW_RT=1`: the other
 switches here do nothing alone. "Default" is what applies under
 `VICTORY_HW_RT=1` when the switch is not set; some are on by default there.
 
+> [!TIP]
+> On 16–20 GB cards, pair `VICTORY_HW_RT=1` with `VICTORY_HW_RT_REUSE=1` (and
+> optionally `VICTORY_HW_RT_DEMOTE=1`) to reclaim overwritten host structures;
+> without `VICTORY_HW_RT_REUSE=1`, structure memory can grow past 5 GB in under
+> 3 minutes of driving and exhaust VRAM.
+
 | Setting | Default | Values | Effect |
 |---|---|---|---|
 | `VICTORY_HW_RT` | unset | 0, 1 | `1`: hardware ray tracing. The translator lifts the traversal loops of the title's ray-tracing programs (its walks of its own structures) to DXR 1.1 ray queries, and the host builds a DXR structure for each structure the title's builder is asked for and binds them to the lifted programs. Needs a card and driver with DXR 1.1 (said in the log, and an error there if not) and ray tracing on (`VICTORY_BVH_BUILDER=1`, the default: the title's builder keeps running). Uses more of the card's memory, growing over a session. Checked by the `hardware RT losses` log line, where every count should be 0; not yet compared hit for hit with the software walk (see [RT parity](RT-PARITY.md)). Changes the translations, so shaders are prepared again once (`./run.sh shaders VICTORY_HW_RT=1` and a warm). `victory translate` with it prints how many programs and loops were lifted and why the others were not |
