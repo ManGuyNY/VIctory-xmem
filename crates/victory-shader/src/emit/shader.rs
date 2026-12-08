@@ -273,12 +273,14 @@ pub fn records_carry_ranges() -> bool {
 #[cfg(test)]
 thread_local! {
     /// For a test's thread alone: [`records`], [`records_carry_places`],
-    /// [`records_carry_ranges`], [`records_copy`] and [`records_vsharp`].
+    /// [`records_carry_ranges`], [`records_copy`], [`records_vsharp`] and
+    /// [`records_tsharp`].
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RECORDS_COPY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RECORDS_VSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RECORDS_TSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Number of reserved record slots at the end of the primary view heap:
@@ -302,6 +304,17 @@ pub const VSHARP_ASIDE_BASE: u32 = VSHARP_UAV_BASE + VSHARP_UAV_SLOTS;
 pub const VSHARP_HEAP_BASE: u32 = VSHARP_ASIDE_BASE + VSHARP_ASIDE_SLOTS;
 pub const VSHARP_NULL: u32 = VSHARP_HEAP_BASE + VSHARP_HEAP_SLOTS;
 pub const VSHARP_TOTAL_SLOTS: u32 = VSHARP_NULL + VSHARP_NULL_GUARD;
+
+/// Parallel direct hardware `T#` (32-byte texture & typed-buffer descriptor)
+/// mirror appended directly above `VSHARP_TOTAL_SLOTS` inside `HostHeap` when
+/// [`records_tsharp`] is enabled (2,359,296 slots = 72 MiB; total `HostHeap`
+/// = 8,912,896 slots = 272 MiB). Every slot `s` in `VSHARP_BASE..VSHARP_TOTAL_SLOTS`
+/// has its live 32-byte `T#` at `s + TSHARP_DELTA`, sharing the same
+/// `VSHARP_NULL_GUARD`-slot null tail at `TSHARP_NULL..TSHARP_TOTAL_SLOTS`.
+pub const TSHARP_DELTA: u32 = VSHARP_TOTAL_SLOTS - VSHARP_BASE;
+pub const TSHARP_BASE: u32 = VSHARP_TOTAL_SLOTS;
+pub const TSHARP_NULL: u32 = VSHARP_NULL + TSHARP_DELTA;
+pub const TSHARP_TOTAL_SLOTS: u32 = TSHARP_NULL + VSHARP_NULL_GUARD;
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -361,6 +374,26 @@ pub fn records_vsharp() -> bool {
         return on;
     }
     RECORDS_VSHARP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static RECORDS_TSHARP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that texture & typed-buffer records mirror their live
+/// 32-byte hardware `T#` descriptors at `+TSHARP_DELTA` inside `HostHeap`
+/// (`TSHARP_BASE..TSHARP_TOTAL_SLOTS`), eliminating the `RECORDS_SELF ->
+/// heap_copy.word3 -> HostHeap[slot]` SMEM pointer chase.
+pub fn set_records_tsharp(on: bool) {
+    RECORDS_TSHARP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether texture & typed-buffer records resolve directly through `HostHeap`
+/// hardware `T#` descriptors ([`set_records_tsharp`]).
+pub fn records_tsharp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RECORDS_TSHARP_HERE.get() {
+        return on;
+    }
+    RECORDS_TSHARP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`RootType::Other`] user words the host fills with the console address

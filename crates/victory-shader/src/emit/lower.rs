@@ -768,6 +768,10 @@ struct Lower<'a> {
     /// Entry-hoisted `base >> 5` slot indices for fixed-table `V#` bases,
     /// avoiding repeated per-buffer right-shifts.
     vsharp_base_slots: HashMap<V, V>,
+    /// Entry-hoisted `(base >> 5) + TSHARP_DELTA` slot indices for fixed-table
+    /// direct `T#` bases, letting small table offsets fold into `s_addk_i32`
+    /// or `s_load_dwordx8` immediates.
+    tsharp_base_slots: HashMap<V, V>,
     records_view: Option<V>,
     records_table: Option<V>,
     records_places: Option<V>,
@@ -2210,6 +2214,16 @@ thread_local! {
 /// the ray-tracing node test (bit 0) and records may be read in a copy of
 /// the view heap (bit 1, [`super::shader::records_copy`]; off leaves the key
 /// as it was).
+/// Whether `props` refers to a texture or non-twin typed/structured buffer
+/// whose live 32-byte descriptor is mirrored directly at `+TSHARP_DELTA`
+/// inside `HostHeap` when [`super::shader::records_tsharp`] is active.
+fn is_direct_tsharp(props: (u32, u32)) -> bool {
+    let kind = props.0 & 0xFF;
+    (1..=9).contains(&kind)
+        || (kind == 10 && !(super::shader::record_twins() != 0 && props.1 == 0x405))
+        || kind == 12
+}
+
 pub fn host_settings() -> [u32; 5] {
     [
         host_max_wave(),
@@ -2218,7 +2232,8 @@ pub fn host_settings() -> [u32; 5] {
         host_rdna(),
         u32::from(host_bvh())
             | u32::from(super::shader::records_copy()) << 1
-            | u32::from(super::shader::records_vsharp()) << 2,
+            | u32::from(super::shader::records_vsharp()) << 2
+            | u32::from(super::shader::records_tsharp()) << 3,
     ]
 }
 
@@ -2908,6 +2923,7 @@ impl<'a> Lower<'a> {
             based: HashMap::new(),
             vsharp_slots: HashMap::new(),
             vsharp_base_slots: HashMap::new(),
+            tsharp_base_slots: HashMap::new(),
             records_view: None,
             records_table: None,
             records_places: None,
@@ -12601,6 +12617,8 @@ impl<'a> Lower<'a> {
                         let here = std::mem::replace(&mut self.cur, target);
                         let h = if super::shader::records_vsharp() && (props.0 & 0xFF) == 11 {
                             self.fixed_vsharp_handle(base, k, props)
+                        } else if super::shader::records_tsharp() && is_direct_tsharp(props) {
+                            self.fixed_tsharp_handle(base, k, props)
                         } else {
                             let locator = if k == 0 {
                                 base
@@ -12770,24 +12788,37 @@ impl<'a> Lower<'a> {
         Some((base, k))
     }
 
+    /// Entry-hoisted `umin(base >> 5, VSHARP_NULL)` slot index for a fixed
+    /// descriptor table base, proving to both GFX11 hardware and RADV's
+    /// descriptor speculation analysis that any `k_slot < VSHARP_NULL_GUARD`
+    /// offset stays inside `HostHeap`'s guard zone.
+    fn table_base_slot(&mut self, base: V) -> V {
+        if let Some(&s) = self.vsharp_base_slots.get(&base) {
+            return s;
+        }
+        let entry = self.s.entry;
+        let k5 = self.s.m.i32(5);
+        let shifted = self.s.m.bin(entry, Bin::LShr, base, k5);
+        let null = self.s.m.i32(super::shader::VSHARP_NULL);
+        let i32t = self.s.t.i32;
+        let clamped = self
+            .s
+            .op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[shifted, null]);
+        self.s.m.tag(clamped, Tag::Clamp);
+        self.vsharp_base_slots.insert(base, clamped);
+        clamped
+    }
+
     /// Direct `HostHeap` `V#` handle for a fixed-table descriptor (`base + k`).
-    /// Hoists `base >> 5` once per table into the entry block; when `k` fits in
-    /// the `VSHARP_NULL_GUARD`-slot zeroed guard tail (`< 128 KiB`), emits
-    /// `base_slot + (k >> 5)` with zero per-buffer clamping so ACO folds
+    /// Hoists `umin(base >> 5, VSHARP_NULL)` once per table into the entry block;
+    /// when `k` fits in the `VSHARP_NULL_GUARD`-slot zeroed guard tail (`< 128 KiB`),
+    /// emits `base_slot + (k >> 5)` with zero per-buffer clamping so ACO folds
     /// `0x50 + k` directly into `s_load_dwordx4`.
     fn fixed_vsharp_handle(&mut self, base: V, k: u32, props: (u32, u32)) -> Result<V, Why> {
         use super::shader::{VSHARP_NULL, VSHARP_NULL_GUARD};
         let access = props.0 & 0xF000;
         let c = self.cur;
-        let base_slot = if let Some(&s) = self.vsharp_base_slots.get(&base) {
-            s
-        } else {
-            let entry = self.s.entry;
-            let k5 = self.s.m.i32(5);
-            let s = self.s.m.bin(entry, Bin::LShr, base, k5);
-            self.vsharp_base_slots.insert(base, s);
-            s
-        };
+        let base_slot = self.table_base_slot(base);
         let k_slot = k >> 5;
         let raw_slot = if k_slot == 0 {
             base_slot
@@ -12811,6 +12842,47 @@ impl<'a> Lower<'a> {
             .heap_handle_at(c, slot, false, false, (11 | access, 0), true);
         self.vsharp_slots.insert(h, slot);
         Ok(h)
+    }
+
+    /// Direct `HostHeap` `T#` handle for a fixed-table texture or typed-buffer
+    /// descriptor (`base + k`). Hoists `umin(base >> 5, VSHARP_NULL) + TSHARP_DELTA`
+    /// once per table into the entry block; when `k < VSHARP_NULL_GUARD * 32`
+    /// (`128 KiB`), emits `tsharp_base + (k >> 5)` with zero per-handle clamping
+    /// and zero `RECORDS_SELF` / `heap_copy.word3` SMEM indirection.
+    fn fixed_tsharp_handle(&mut self, base: V, k: u32, props: (u32, u32)) -> Result<V, Why> {
+        use super::shader::{TSHARP_DELTA, VSHARP_NULL, VSHARP_NULL_GUARD};
+        let c = self.cur;
+        let base_slot = self.table_base_slot(base);
+        let k_slot = k >> 5;
+        let slot = if k_slot < VSHARP_NULL_GUARD {
+            let tbase = if let Some(&s) = self.tsharp_base_slots.get(&base) {
+                s
+            } else {
+                let entry = self.s.entry;
+                let delta = self.s.m.i32(TSHARP_DELTA);
+                let s = self.s.m.bin(entry, Bin::Add, base_slot, delta);
+                self.tsharp_base_slots.insert(base, s);
+                s
+            };
+            if k_slot == 0 {
+                tbase
+            } else {
+                let ks = self.s.m.i32(k_slot);
+                self.s.m.bin(c, Bin::Add, tbase, ks)
+            }
+        } else {
+            let ks = self.s.m.i32(k_slot);
+            let raw_slot = self.s.m.bin(c, Bin::Add, base_slot, ks);
+            let null = self.s.m.i32(VSHARP_NULL);
+            let i32t = self.s.t.i32;
+            let clamped = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+            self.s.m.tag(clamped, Tag::Clamp);
+            let delta = self.s.m.i32(TSHARP_DELTA);
+            self.s.m.bin(c, Bin::Add, clamped, delta)
+        };
+        Ok(self.s.heap_handle_at(c, slot, false, false, props, true))
     }
 
     fn view_handle(
@@ -13320,6 +13392,32 @@ impl<'a> Lower<'a> {
                 Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
             }
             13 => Err("a constant buffer view read as one"),
+            _ if super::shader::records_tsharp() && is_direct_tsharp(props) => {
+                use super::shader::{TSHARP_DELTA, VSHARP_BASE, VSHARP_NULL};
+                let c = self.cur;
+                let k5 = self.s.m.i32(5);
+                let raw_slot = self.s.m.bin(c, Bin::LShr, locator, k5);
+                let null = self.s.m.i32(VSHARP_NULL);
+                let vslot = if fixed {
+                    let i32t = self.s.t.i32;
+                    let clamped =
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+                    self.s.m.tag(clamped, Tag::Clamp);
+                    clamped
+                } else {
+                    let base = self.s.m.i32(VSHARP_BASE);
+                    let span = self.s.m.i32(VSHARP_NULL - VSHARP_BASE);
+                    let within = self.s.m.bin(c, Bin::Sub, raw_slot, base);
+                    let ok = self.s.m.cmp(c, pred::IULT, within, span);
+                    self.s.m.select(c, ok, raw_slot, null)
+                };
+                let delta = self.s.m.i32(TSHARP_DELTA);
+                let slot = self.s.m.bin(c, Bin::Add, vslot, delta);
+                Ok(self
+                    .s
+                    .heap_handle_at(c, slot, false, nonuniform, props, true))
+            }
             kind => {
                 let c = self.cur;
                 // Textures (DXIL resource kinds 1 to 9): descriptors of eight
@@ -21991,6 +22089,52 @@ mod tests {
             "records_vsharp DXIL ({}) must be smaller than stage6 ({})",
             stage7.dxil.len(),
             stage6.dxil.len()
+        );
+    }
+
+    /// With `records_tsharp()` enabled on top of `records_vsharp()`, texture
+    /// descriptors index `ResourceDescriptorHeap[(locator >> 5) + TSHARP_DELTA]`
+    /// directly without loading `RECORDS_SELF` or `heap_copy.word3`.
+    #[test]
+    fn records_tsharp_skips_record_slot_and_records_self() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_COPY_HERE, RECORDS_HERE,
+            RECORDS_RESERVED, RECORDS_TSHARP_HERE, RECORDS_VSHARP_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let run = |tsharp: bool| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - RECORDS_RESERVED));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(true));
+            RECORDS_VSHARP_HERE.set(Some(true));
+            RECORDS_TSHARP_HERE.set(Some(tsharp));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_TSHARP_HERE.set(None);
+            RECORDS_VSHARP_HERE.set(None);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let vsharp_only = run(false);
+        let tsharp = run(true);
+        assert!(
+            tsharp.dxil.len() < vsharp_only.dxil.len(),
+            "records_tsharp DXIL ({}) must be smaller than records_vsharp-only ({})",
+            tsharp.dxil.len(),
+            vsharp_only.dxil.len()
         );
     }
 

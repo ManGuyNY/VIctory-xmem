@@ -3366,6 +3366,15 @@ impl State {
         if copy_bytes < bytes {
             // SAFETY: remaining tail `[copy_bytes..bytes)` is inside the allocated ring slice.
             unsafe { std::ptr::write_bytes((to + copy_bytes) as *mut u8, 0, bytes - copy_bytes) };
+            if victory_shader::emit::records_tsharp() {
+                // SAFETY: parallel `T#` mirror tail at `+TSHARP_DELTA * 32` is mapped in `HostHeap`.
+                unsafe {
+                    crate::records::fill_tsharp_null(
+                        to + victory_shader::emit::TSHARP_DELTA as usize * 32 + copy_bytes,
+                        bytes - copy_bytes,
+                    );
+                }
+            }
         }
         for &k in uncovered {
             if k >= copy_n {
@@ -3401,6 +3410,13 @@ impl State {
             };
             crate::records::encode_slot(&mut words, 0);
             unsafe { record.write(words) };
+            if victory_shader::emit::records_tsharp() {
+                let trecord = (to
+                    + victory_shader::emit::TSHARP_DELTA as usize * 32
+                    + k as usize * 32) as *mut [u32; 8];
+                // SAFETY: parallel `T#` slot inside `HostHeap` ring.
+                unsafe { trecord.write(crate::descriptor::host::tsharp_null_desc()) };
+            }
         }
         Some(locator)
     }

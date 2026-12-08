@@ -260,7 +260,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                             r.0 == r.1
                         };
                         let delta = cur_frame.saturating_sub(last_audit_frame);
-                        if (delta >= 4 && idle) || delta >= 8 {
+                        if (delta >= 1 && crate::records::crowded()) || (delta >= 4 && idle) || delta >= 8 {
                             last_audit_frame = cur_frame;
                             let _audit =
                                 crate::timeline::span("the heaps' records, audit & reclaim");

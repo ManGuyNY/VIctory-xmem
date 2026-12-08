@@ -29,6 +29,9 @@ fn main() {
         victory_shader::emit::set_records_copy(true);
         if std::env::var("K_VSHARP").map_or(true, |v| v != "0") {
             victory_shader::emit::set_records_vsharp(true);
+            if std::env::var("K_TSHARP").map_or(true, |v| v != "0") {
+                victory_shader::emit::set_records_tsharp(true);
+            }
         }
     }
     let host = match Host::new(false) {

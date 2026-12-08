@@ -1,3 +1,173 @@
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+index 163399e..bf66162 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+@@ -187,14 +187,118 @@ load_inline_buffer_descriptor(nir_builder *b, lower_descriptors_state *state, ni
+    return nir_vec4(b, rsrc, nir_imm_int(b, desc[1]), nir_imm_int(b, desc[2]), nir_imm_int(b, desc[3]));
+ }
+ 
++static bool
++radv_heap_scalar_can_speculate(nir_scalar s, unsigned depth)
++{
++   s = nir_scalar_chase_movs(s);
++   if (!s.def || nir_scalar_is_const(s))
++      return true;
++   if (depth > 10)
++      return false;
++
++   nir_instr *instr = nir_def_instr(s.def);
++   if (instr->type != nir_instr_type_alu)
++      return false;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   switch (alu->op) {
++   case nir_op_umin: {
++      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
++      return (nir_scalar_is_const(a) && nir_scalar_as_uint(a) <= 0x20000000u) ||
++             (nir_scalar_is_const(b) && nir_scalar_as_uint(b) <= 0x20000000u);
++   }
++   case nir_op_iand: {
++      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
++      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
++      return (nir_scalar_is_const(a) && nir_scalar_as_uint(a) <= 0x1fffffffu) ||
++             (nir_scalar_is_const(b) && nir_scalar_as_uint(b) <= 0x1fffffffu) ||
++             (radv_heap_scalar_can_speculate(a, depth + 1) &&
++              radv_heap_scalar_can_speculate(b, depth + 1));
++   }
++   case nir_op_bcsel: {
++      nir_scalar a = nir_scalar_chase_alu_src(s, 1);
++      nir_scalar b = nir_scalar_chase_alu_src(s, 2);
++      if (radv_heap_scalar_can_speculate(a, depth + 1) &&
++          radv_heap_scalar_can_speculate(b, depth + 1))
++         return true;
++      /* Range clamp: bcsel(ult(isub/iadd(x, const_base), const_span), x, const_null). */
++      nir_scalar cond = nir_scalar_chase_alu_src(s, 0);
++      if (nir_scalar_is_const(b) && nir_scalar_is_alu(cond) &&
++          nir_scalar_alu_op(cond) == nir_op_ult &&
++          nir_scalar_is_const(nir_scalar_chase_alu_src(cond, 1))) {
++         nir_scalar lhs = nir_scalar_chase_alu_src(cond, 0);
++         if (nir_scalar_is_alu(lhs) &&
++             (nir_scalar_alu_op(lhs) == nir_op_isub || nir_scalar_alu_op(lhs) == nir_op_iadd) &&
++             nir_scalar_equal(nir_scalar_chase_alu_src(lhs, 0), a) &&
++             nir_scalar_is_const(nir_scalar_chase_alu_src(lhs, 1)))
++            return true;
++      }
++      return false;
++   }
++   case nir_op_iadd:
++   case nir_op_isub:
++   case nir_op_ishl:
++   case nir_op_ushr:
++   case nir_op_ior:
++   case nir_op_imul:
++      return radv_heap_scalar_can_speculate(nir_scalar_chase_alu_src(s, 0), depth + 1) &&
++             radv_heap_scalar_can_speculate(nir_scalar_chase_alu_src(s, 1), depth + 1);
++   case nir_op_ubitfield_extract:
++   case nir_op_bitfield_insert:
++      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
++         if (!radv_heap_scalar_can_speculate(nir_scalar_chase_alu_src(s, i), depth + 1))
++            return false;
++      }
++      return true;
++   default:
++      return false;
++   }
++}
++
++static bool
++radv_heap_offset_can_speculate(nir_def *def, unsigned depth)
++{
++   if (!def)
++      return true;
++   return radv_heap_scalar_can_speculate(nir_get_scalar(def, 0), depth);
++}
++
++static nir_def *
++load_heap_smem_desc(nir_builder *b, lower_descriptors_state *state, unsigned size, nir_def *rsrc, bool is_heap)
++{
++   nir_def *raw_off = NULL;
++   if (is_heap && nir_def_instr(rsrc)->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_def_as_alu(rsrc);
++      if (alu->op == nir_op_vec3)
++         raw_off = alu->src[1].src.ssa;
++   }
++   bool can_spec = is_heap && raw_off && radv_heap_offset_can_speculate(raw_off, 0);
++   enum gl_access_qualifier smem_access = can_spec ? ACCESS_CAN_SPECULATE : 0;
++   nir_cursor orig = b->cursor;
++   bool hoisted = false;
++   if (can_spec && !mesa_shader_stage_is_rt(b->shader->info.stage) &&
++       nir_def_instr(raw_off)->type != nir_instr_type_load_const) {
++      nir_block *def_block = nir_def_block(rsrc);
++      if (def_block != nir_cursor_current_block(orig) && def_block != nir_start_block(b->impl)) {
++         b->cursor = nir_after_instr_and_phis(nir_def_instr(rsrc));
++         hoisted = true;
++      }
++   }
++   nir_def *desc_set = convert_pointer_to_64_bit(b, state, nir_channel(b, rsrc, 0));
++   nir_def *desc = ac_nir_load_smem(b, size, desc_set, nir_channel(b, rsrc, 1), 4, smem_access);
++   if (hoisted)
++      b->cursor = orig;
++   return desc;
++}
++
+ static nir_def *
+ load_buffer_descriptor(nir_builder *b, lower_descriptors_state *state, nir_def *rsrc, unsigned access)
+ {
+    if (access & ACCESS_NON_UNIFORM)
+       return nir_iadd(b, nir_channel(b, rsrc, 0), nir_channel(b, rsrc, 1));
+ 
+-   nir_def *desc_set = convert_pointer_to_64_bit(b, state, nir_channel(b, rsrc, 0));
+-   return ac_nir_load_smem(b, 4, desc_set, nir_channel(b, rsrc, 1), 4, 0);
++   return load_heap_smem_desc(b, state, 4, rsrc, state->info->descriptor_heap);
+ }
+ 
+ static nir_def *
+@@ -228,8 +332,7 @@ visit_ssbo_descriptor_amd(nir_builder *b, lower_descriptors_state *state, nir_in
+       desc = nir_load_global(b, 4, 32, ptr, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER, .align_mul = 16);
+    } else {
+       /* load the entire descriptor so it can be CSE'd */
+-      nir_def *ptr = convert_pointer_to_64_bit(b, state, nir_channel(b, rsrc, 0));
+-      desc = ac_nir_load_smem(b, 4, ptr, nir_channel(b, rsrc, 1), 4, 0);
++      desc = load_heap_smem_desc(b, state, 4, rsrc, state->info->descriptor_heap);
+    }
+ 
+    nir_def_replace(&intrin->def, desc);
+@@ -301,13 +404,30 @@ get_sampler_desc(nir_builder *b, lower_descriptors_state *state, nir_deref_instr
+       break;
+    }
+ 
+-   nir_def *index_offset = index ? nir_iadd_imm_nuw(b, index, offset) : nir_imm_int(b, offset);
+-
+-   if (non_uniform)
++   if (non_uniform) {
++      nir_def *index_offset = index ? nir_iadd_imm_nuw(b, index, offset) : nir_imm_int(b, offset);
+       return nir_iadd(b, desc_ptr, index_offset);
++   }
+ 
++   bool can_spec = !deref && radv_heap_offset_can_speculate(index, 0);
++   enum gl_access_qualifier smem_access = can_spec ? ACCESS_CAN_SPECULATE : 0;
++   nir_cursor orig = b->cursor;
++   bool hoisted = false;
++   if (can_spec && !mesa_shader_stage_is_rt(b->shader->info.stage) &&
++       index && nir_def_instr(index)->type != nir_instr_type_load_const) {
++      nir_block *def_block = nir_def_block(index);
++      if (def_block != nir_cursor_current_block(orig) && def_block != nir_start_block(b->impl)) {
++         b->cursor = nir_after_instr_and_phis(nir_def_instr(index));
++         desc_ptr = load_heap_ptr(b, state, desc_type == AC_DESC_SAMPLER ? RADV_HEAP_SAMPLER : RADV_HEAP_RESOURCE);
++         hoisted = true;
++      }
++   }
++
++   nir_def *index_offset = index ? nir_iadd_imm_nuw(b, index, offset) : nir_imm_int(b, offset);
+    nir_def *addr = convert_pointer_to_64_bit(b, state, desc_ptr);
+-   nir_def *desc = ac_nir_load_smem(b, size, addr, index_offset, size * 4u, 0);
++   nir_def *desc = ac_nir_load_smem(b, size, addr, index_offset, size * 4u, smem_access);
++   if (hoisted)
++      b->cursor = orig;
+ 
+    if (desc_type == AC_DESC_IMAGE && state->has_image_load_dcc_bug && !tex && !write) {
+       nir_def *rsrc6 = nir_channel(b, desc, 6);
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
 index 6abb751..af53c47 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
@@ -1438,6 +1608,68 @@ index dcc1717..596c2b0 100644
     vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(mem->bo), true);
     if (mem->vk.host_ptr == NULL)
        device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
+diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
+index 7bc63a5..34b46b6 100644
+--- a/src/amd/vulkan/radv_pipeline.c
++++ b/src/amd/vulkan/radv_pipeline.c
+@@ -250,6 +250,48 @@ non_uniform_access_callback(const nir_src *src, void *_)
+    return nir_chase_binding(*src).success ? 0x2 : 0x3;
+ }
+ 
++static bool
++radv_licm_filter(nir_instr *instr, nir_loop *loop, bool block_dominates_exit)
++{
++   if (block_dominates_exit)
++      return true;
++   if (!nir_instr_can_speculate(instr))
++      return false;
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++      if (intrin->intrinsic == nir_intrinsic_load_global ||
++          intrin->intrinsic == nir_intrinsic_load_global_amd)
++         return (nir_intrinsic_access(intrin) & (ACCESS_SMEM_AMD | ACCESS_CAN_SPECULATE)) ==
++                (ACCESS_SMEM_AMD | ACCESS_CAN_SPECULATE);
++      return intrin->intrinsic == nir_intrinsic_load_user_data_amd ||
++             intrin->intrinsic == nir_intrinsic_load_scalar_arg_amd ||
++             intrin->intrinsic == nir_intrinsic_load_push_constant;
++   }
++   if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      switch (alu->op) {
++      case nir_op_iadd:
++      case nir_op_isub:
++      case nir_op_ishl:
++      case nir_op_ushr:
++      case nir_op_iand:
++      case nir_op_ior:
++      case nir_op_imul:
++      case nir_op_umin:
++      case nir_op_u2u64:
++      case nir_op_pack_64_2x32_split:
++      case nir_op_mov:
++      case nir_op_vec2:
++      case nir_op_vec3:
++      case nir_op_vec4:
++         return true;
++      default:
++         return false;
++      }
++   }
++   return false;
++}
++
+ void
+ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
+                      struct radv_shader_stage *stage)
+@@ -382,7 +424,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+    nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;
+ 
+    if (!stage->key.optimisations_disabled) {
+-      NIR_PASS(_, stage->nir, nir_opt_licm, NULL);
++      NIR_PASS(_, stage->nir, nir_opt_licm, radv_licm_filter);
+ 
+       if (stage->stage == MESA_SHADER_VERTEX) {
+          /* Always load all VS inputs at the top to eliminate needless VMEM->s_wait->VMEM sequences.
 diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
 index e200bcb..74ca5e5 100644
 --- a/src/amd/vulkan/radv_radeon_winsys.h

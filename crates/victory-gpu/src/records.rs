@@ -21,7 +21,8 @@ const ROWS: usize =
 const SHARDS: usize = 64;
 const PLACED_SHARDS: usize = 16;
 const AUDIT: u32 = 2048;
-const LONG: u32 = 64;
+const AUDIT_CROWDED: u32 = 8192;
+const LONG: u32 = 2;
 const BUSY: u32 = 1 << 30;
 const SIDE: usize = 64 << 20;
 const UAV_SIDE: usize = 16 << 20;
@@ -46,6 +47,7 @@ pub(crate) struct Canon {
     /// slots holding it, eliminating the O(SLOTS) scan in `refresh_texture`.
     placed_by_start: Box<[PlacedShard]>,
     free: Mutex<VecDeque<u32>>,
+    free_len: AtomicUsize,
     next: AtomicU32,
     cursor: AtomicU32,
 }
@@ -196,6 +198,256 @@ pub(crate) fn null_locator() -> u32 {
 }
 
 static READY: AtomicUsize = AtomicUsize::new(0);
+static CANON_HOST_CPU: AtomicUsize = AtomicUsize::new(0);
+
+/// 64-byte cache-line-isolated lock-free seqlocked RAM mirror of one canonical
+/// `HostHeap` 32-byte `T#` descriptor (`0..SLOTS`).
+/// - `seq == 0`: never written yet (reads as `tsharp_null_desc()`)
+/// - odd `seq`: writer in `on_canon_descriptor_write` holds the slot
+/// - even `seq != 0`: consistent snapshot in `words[0..8]`
+///
+/// Readers (`process_runs`, `copy_resolved_*`, `propagate_dirty_tsharps`) are
+/// 100% lock-free with zero atomic writes and zero contention on hot shared
+/// textures (e.g. default white/black/blank textures bound in thousands of slots).
+#[repr(C, align(64))]
+struct CanonTsharpSlot {
+    seq: AtomicU32,
+    words: [AtomicU32; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<CanonTsharpSlot>() == 64);
+
+fn tsharp_slots() -> &'static [CanonTsharpSlot] {
+    static SLOTS_ARR: OnceLock<Box<[CanonTsharpSlot]>> = OnceLock::new();
+    SLOTS_ARR.get_or_init(|| {
+        (0..SLOTS)
+            .map(|_| CanonTsharpSlot {
+                seq: AtomicU32::new(0),
+                words: [const { AtomicU32::new(0) }; 8],
+            })
+            .collect()
+    })
+}
+
+/// 128 KiB dirty bitset (`1 bit` per canonical slot `0..SLOTS`) + 2 KiB L1
+/// summary bitmap (1 bit per 64-slot word) marked by `on_canon_descriptor_write`
+/// and drained in ~15-40 us by `propagate_dirty_tsharps` at the end of `round_dirty`.
+static TSHARP_DIRTY_CSLOTS: [AtomicU64; SLOTS as usize / 64] =
+    [const { AtomicU64::new(0) }; SLOTS as usize / 64];
+static TSHARP_DIRTY_L1: [AtomicU64; (SLOTS as usize / 64) / 64] =
+    [const { AtomicU64::new(0) }; (SLOTS as usize / 64) / 64];
+static TSHARP_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Canonical slot currently being mirrored inside `told_at_words` for a
+    /// solo reference (`refs == 1`) whose `hslot` is immediately written via
+    /// `tbuf` in `process_runs`, avoiding an unnecessary full-heap propagation.
+    static IN_TOLD_SOLO_SLOT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+unsafe fn write_slot_32(dst: usize, words: &[u32; 8]) {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+    // SAFETY: caller guarantees `dst` is a valid 32-byte slot; AVX is enabled.
+    unsafe {
+        let v = _mm256_loadu_si256(words.as_ptr() as *const __m256i);
+        _mm256_storeu_si256(dst as *mut __m256i, v);
+    }
+}
+
+/// Fills `bytes` (a multiple of 32) at `dst` with the probed 32-byte null `T#`.
+///
+/// # Safety
+/// `dst` must span `bytes` valid writable bytes, a multiple of 32.
+pub(crate) unsafe fn fill_tsharp_null(dst: usize, bytes: usize) {
+    let null = crate::descriptor::host::tsharp_null_desc();
+    for off in (0..bytes).step_by(32) {
+        // SAFETY: caller's bounds.
+        unsafe { write_slot_32(dst + off, &null) };
+    }
+}
+
+/// Called from `HostHeap::copy_to` on `Canon::host` whenever canonical slot
+/// `cslot < SLOTS` is updated: writes `desc` into the seqlocked RAM mirror and
+/// marks `cslot` in `TSHARP_DIRTY_CSLOTS` so `round_dirty` propagates it to
+/// every referencing `heap_copy` `T#` slot before the next GPU submission.
+pub(crate) fn on_canon_descriptor_write(cslot: u32, desc: [u32; 8]) {
+    if cslot >= SLOTS {
+        return;
+    }
+    let slot = &tsharp_slots()[cslot as usize];
+    let s0 = loop {
+        let cur = slot.seq.load(Relaxed);
+        if cur & 1 == 0
+            && slot
+                .seq
+                .compare_exchange_weak(cur, cur.wrapping_add(1), Acquire, Relaxed)
+                .is_ok()
+        {
+            break cur;
+        }
+        std::hint::spin_loop();
+    };
+    for i in 0..8 {
+        slot.words[i].store(desc[i], Relaxed);
+    }
+    let mut s2 = s0.wrapping_add(2);
+    if s2 == 0 {
+        s2 = 2;
+    }
+    slot.seq.store(s2, Release);
+    let refs = canon_ref_count(cslot);
+    if (READY.load(Relaxed) != 0 && refs == 0)
+        || (refs == 1 && IN_TOLD_SOLO_SLOT.get() == cslot)
+    {
+        return;
+    }
+    let w = (cslot >> 6) as usize;
+    TSHARP_DIRTY_CSLOTS[w].fetch_or(1u64 << (cslot & 63), AcqRel);
+    TSHARP_DIRTY_L1[w >> 6].fetch_or(1u64 << (w & 63), AcqRel);
+    TSHARP_ANY_DIRTY.store(true, Release);
+}
+
+#[inline]
+fn read_canon_desc(cslot: u32, null_desc: [u32; 8]) -> [u32; 8] {
+    if cslot == 0 || cslot >= SLOTS {
+        return null_desc;
+    }
+    let slot = &tsharp_slots()[cslot as usize];
+    loop {
+        let s1 = slot.seq.load(Acquire);
+        if s1 == 0 {
+            return null_desc;
+        }
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let mut w = [0u32; 8];
+        for i in 0..8 {
+            w[i] = slot.words[i].load(Relaxed);
+        }
+        std::sync::atomic::fence(Acquire);
+        if slot.seq.load(Relaxed) == s1 {
+            return w;
+        }
+    }
+}
+
+/// Propagates any canonical `T#` descriptors updated via `on_canon_descriptor_write`
+/// (texture upload flips, `refresh_texture`, `rest`, `unmake`, `stand_in`) into
+/// every live `heap_copy` `T#` mirror slot in parallel across worker threads.
+fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
+    if !TSHARP_ANY_DIRTY.swap(false, AcqRel) {
+        return;
+    }
+    const WORDS: usize = SLOTS as usize / 64;
+    static SCRATCH: OnceLock<Mutex<Box<[u64]>>> = OnceLock::new();
+    let mut dirty = SCRATCH
+        .get_or_init(|| Mutex::new(vec![0u64; WORDS].into_boxed_slice()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut dirty_words: Vec<usize> = Vec::with_capacity(32);
+    let mut small = [0u32; 8];
+    let mut small_n = 0usize;
+    let mut min_slot = u32::MAX;
+    let mut max_slot = 0u32;
+    for (l1_idx, l1_word) in TSHARP_DIRTY_L1.iter().enumerate() {
+        if l1_word.load(Relaxed) == 0 {
+            continue;
+        }
+        let mut l1_bits = l1_word.swap(0, AcqRel);
+        while l1_bits != 0 {
+            let b = l1_bits.trailing_zeros() as usize;
+            l1_bits &= l1_bits - 1;
+            let w_idx = (l1_idx << 6) | b;
+            let bits = TSHARP_DIRTY_CSLOTS[w_idx].swap(0, AcqRel);
+            if bits != 0 {
+                dirty[w_idx] = bits;
+                dirty_words.push(w_idx);
+                let base = (w_idx as u32) << 6;
+                let lo = base + bits.trailing_zeros();
+                let hi = base + (63 - bits.leading_zeros());
+                min_slot = min_slot.min(lo);
+                max_slot = max_slot.max(hi);
+                if small_n <= small.len() {
+                    let mut m = bits;
+                    while m != 0 {
+                        if small_n < small.len() {
+                            small[small_n] = base + m.trailing_zeros();
+                        }
+                        small_n += 1;
+                        m &= m - 1;
+                    }
+                }
+            }
+        }
+    }
+    if min_slot > max_slot || count == 0 {
+        return;
+    }
+    let len = (count as usize).min(cells.len());
+    let null_tsharp = crate::descriptor::host::tsharp_null_desc();
+    let tdst_base = at + victory_shader::emit::TSHARP_DELTA as usize * 32;
+    let jobs = 6usize.min(len.div_ceil(16384)).max(1);
+    let per_job = len.div_ceil(jobs);
+    if small_n <= small.len() {
+        let mut descs = [[0u32; 8]; 8];
+        for i in 0..small_n {
+            descs[i] = read_canon_desc(small[i], null_tsharp);
+        }
+        let small_slice = &small[..small_n];
+        let descs_ref = &descs;
+        crate::jobs::each_view(true, jobs, &|job| {
+            let lo = job * per_job;
+            let hi = (lo + per_job).min(len);
+            for index in lo..hi {
+                let cslot = cells[index].load(Relaxed);
+                if cslot >= min_slot && cslot <= max_slot {
+                    for (i, &target) in small_slice.iter().enumerate() {
+                        if cslot == target {
+                            // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
+                            unsafe { write_slot_32(tdst_base + index * 32, &descs_ref[i]) };
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
+        let dirty_ref: &[u64] = &dirty;
+        crate::jobs::each_view(true, jobs, &|job| {
+            let lo = job * per_job;
+            let hi = (lo + per_job).min(len);
+            for index in lo..hi {
+                let cslot = cells[index].load(Relaxed);
+                if cslot >= min_slot && cslot <= max_slot {
+                    // SAFETY: `cslot <= max_slot < SLOTS`, so `(cslot >> 6) < WORDS`.
+                    let w = unsafe { *dirty_ref.get_unchecked((cslot >> 6) as usize) };
+                    if (w >> (cslot & 63)) & 1 != 0 {
+                        let desc = read_canon_desc(cslot, null_tsharp);
+                        // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
+                        unsafe { write_slot_32(tdst_base + index * 32, &desc) };
+                    }
+                }
+            }
+        });
+    }
+    for w_idx in dirty_words {
+        dirty[w_idx] = 0;
+    }
+}
+
+#[inline]
+fn in_vsharp_region(ptr: usize) -> bool {
+    let base = CANON_HOST_CPU.load(Relaxed);
+    if base == 0 {
+        return false;
+    }
+    let lo = base + victory_shader::emit::VSHARP_BASE as usize * 32;
+    let hi = base + victory_shader::emit::VSHARP_NULL as usize * 32;
+    ptr >= lo && ptr < hi
+}
 
 pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
     let at = READY.load(Acquire);
@@ -506,6 +758,8 @@ impl Canon {
             ));
         };
         let host: &'static HostHeap = unsafe { &*std::ptr::from_ref(host) };
+        CANON_HOST_CPU.store(host.slot_cpu_ptr(0), Release);
+        host.enable_canon_tsharp();
         let cells = |n: u32| (0..n).map(|_| AtomicU32::new(0)).collect::<Box<[_]>>();
         Canon {
             heap,
@@ -517,6 +771,7 @@ impl Canon {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             placed_by_start: (0..PLACED_SHARDS).map(|_| PlacedShard::default()).collect(),
             free: Mutex::new(VecDeque::new()),
+            free_len: AtomicUsize::new(0),
             next: AtomicU32::new(1),
             cursor: AtomicU32::new(1),
         }
@@ -588,6 +843,7 @@ impl Canon {
             .unwrap_or_else(|e| e.into_inner())
             .pop_front()
         {
+            self.free_len.fetch_sub(1, Relaxed);
             return slot;
         }
         let slot = self.next.fetch_add(1, AcqRel);
@@ -611,7 +867,7 @@ impl Canon {
             if slot == 0 {
                 drop(map);
                 let rest = REST.load(Relaxed);
-                self.reclaim(SLOTS, rest, rest);
+                self.reclaim_at_least(1024, SLOTS, rest, rest);
                 map = shard.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(&slot) = map.get(&key) {
                     return slot;
@@ -683,12 +939,20 @@ impl Canon {
     }
 
     fn reclaim(&self, most: u32, rest: u32, long: u32) {
+        let _ = self.reclaim_at_least(u32::MAX, most, rest, long);
+    }
+
+    fn reclaim_at_least(&self, goal: u32, most: u32, rest: u32, long: u32) -> u32 {
         let end = self.next.load(Acquire).min(SLOTS);
-        if end <= 1 || rest == u32::MAX {
-            return;
+        if end <= 1 || rest == u32::MAX || goal == 0 {
+            return 0;
         }
         let aged = |slot: u32| step().saturating_sub(self.named[slot as usize].load(Relaxed));
+        let mut freed = 0u32;
         for _ in 0..most.min(end - 1) {
+            if freed >= goal {
+                break;
+            }
             let mut slot = self.cursor.fetch_add(1, Relaxed);
             if slot >= end {
                 self.cursor.store(2, Relaxed);
@@ -750,19 +1014,37 @@ impl Canon {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push_back(slot);
+            self.free_len.fetch_add(1, Relaxed);
             STATS[FREED].fetch_add(1, Relaxed);
+            freed += 1;
         }
+        freed
+    }
+
+    fn is_crowded(&self) -> bool {
+        self.next.load(Relaxed) > SLOTS / 2
+            && self.free_len.load(Relaxed) < (SLOTS / 8) as usize
     }
 
     fn long(&self, rest: u32) -> u32 {
-        let crowded = self.next.load(Relaxed) > SLOTS / 2
-            && self.free.lock().unwrap_or_else(|e| e.into_inner()).len() < (SLOTS / 16) as usize;
-        if crowded {
+        if self.is_crowded() {
             rest.saturating_mul(LONG)
         } else {
             u32::MAX
         }
     }
+}
+
+/// Lock-free check for whether `Canon` is past half capacity with fewer than
+/// `SLOTS / 8` recycled slots free so `victory-heap-sync` steps up background
+/// reclamation before `next` can ever hit `SLOTS`.
+pub(crate) fn crowded() -> bool {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return false;
+    }
+    // SAFETY: `READY` stores `&'static Canon` with `Release` once initialized.
+    unsafe { &*(at as *const Canon) }.is_crowded()
 }
 
 fn typed(view: &View) -> bool {
@@ -939,6 +1221,10 @@ fn told_at_words(c: &Canon, cell: &AtomicU32, words: &[u32; 4]) -> (u32, u64, u6
     if old != 0 {
         c.release(old);
     }
+    let solo = slot != 0 && c.refs[slot as usize].load(Acquire) == 1;
+    if solo {
+        IN_TOLD_SOLO_SLOT.set(slot);
+    }
     if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
         c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
     }
@@ -949,6 +1235,9 @@ fn told_at_words(c: &Canon, cell: &AtomicU32, words: &[u32; 4]) -> (u32, u64, u6
             && words[3] & BUFFER == 0
             && c.host.stand_in(slot, old),
     );
+    if solo {
+        IN_TOLD_SOLO_SLOT.set(0);
+    }
     (slot, 1, stood)
 }
 
@@ -1035,12 +1324,20 @@ fn process_runs(
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let tsharp = vsharp.is_some() && victory_shader::emit::records_tsharp();
+    let null_tsharp = if tsharp {
+        crate::descriptor::host::tsharp_null_desc()
+    } else {
+        [0; 8]
+    };
+    let tsharp_byte_delta = victory_shader::emit::TSHARP_DELTA as usize * 32;
     let mirror = vsharp.is_some().then(MirrorSnapshot::capture);
     let (split, jobs) = partition_runs(runs, count, max_run, target_job);
     const CHUNK: usize = 64;
     crate::jobs::each_view(true, jobs.len(), &|n| {
         let (mut moved, mut stood) = (0u64, 0u64);
         let mut buf = [[0u32; 8]; CHUNK];
+        let mut tbuf = [[0u32; 8]; CHUNK];
         let (j_start, j_end) = jobs[n];
         for &(first, len) in &split[j_start..j_end] {
             let end = (first + len).min(count);
@@ -1057,26 +1354,31 @@ fn process_runs(
                     };
                     // 2. Resolve, refcount & pre-validate card slots in L1 RAM
                     //    (zero WC ReBAR writes interleaved with atomics).
+                    //    Changed `T#` slots (`m != 0`) are read lock-free into `tbuf`
+                    //    and flushed in one pure WC burst in step 3.
+                    let mut tmask = 0u64;
                     for k in 0..batch {
                         let index = pos as usize + k;
-                        let resolved = if let Some(cell) = cells.get(index) {
+                        let (resolved, changed) = if let Some(cell) = cells.get(index) {
                             if buf[k][0] != VIEW_TAG {
                                 if cell.load(Relaxed) != 0 {
                                     let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
                                     let (_, m, s) = told_at_words(c, cell, &head);
                                     moved += m;
                                     stood += s;
+                                    (0, m != 0)
+                                } else {
+                                    (0, false)
                                 }
-                                0
                             } else {
                                 let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
                                 let (resolved, m, s) = told_at_words(c, cell, &head);
                                 moved += m;
                                 stood += s;
-                                resolved
+                                (resolved, m != 0)
                             }
                         } else {
-                            0
+                            (0, false)
                         };
                         encode_card_slot_with(
                             &mut buf[k],
@@ -1087,10 +1389,24 @@ fn process_runs(
                             vsharp,
                             mirror.as_ref(),
                         );
+                        if tsharp && changed {
+                            tbuf[k] = read_canon_desc(buf[k][3], null_tsharp);
+                            tmask |= 1u64 << k;
+                        }
                     }
-                    // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
+                    // 3. Flush encoded chunks to ReBAR VRAM in uninterrupted sequential WC bursts.
                     // SAFETY: `at + off` spans `bytes` inside `heap_copy` and does not overlap `buf`.
                     unsafe { copy_slots(buf.as_ptr() as usize, at + off, bytes) };
+                    if tmask != 0 {
+                        let tdst = at + tsharp_byte_delta + off;
+                        let mut m = tmask;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            // SAFETY: `tdst + k * 32` is mapped in `HostHeap`'s `T#` mirror.
+                            unsafe { write_slot_32(tdst + k * 32, &tbuf[k]) };
+                        }
+                    }
                     pos += batch as u32;
                 }
             } else {
@@ -1149,6 +1465,11 @@ pub(crate) fn round_dirty() {
             .fold(0u32, |acc, &(_, n)| acc.saturating_add(n));
         let target = (total / 6).clamp(512, 4096);
         all += process_runs(c, start, count, cells, copy, &runs, target, target);
+        if victory_shader::emit::records_tsharp()
+            && let Some(at) = copy.or_else(|| existing_heap_copy(start, count))
+        {
+            propagate_dirty_tsharps(at, count, cells);
+        }
     });
     if all != 0 {
         STATS[TOLD].fetch_add(all, Relaxed);
@@ -1159,6 +1480,8 @@ pub(crate) fn round_dirty() {
 /// waking the submitting lane so it never stalls `drop(heaps_synced)`.
 pub(crate) fn audit_and_reclaim() {
     let c = canon();
+    let crowded = c.is_crowded();
+    let batch = if crowded { AUDIT_CROWDED } else { AUDIT };
     let mut all = 0u64;
     let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
@@ -1169,19 +1492,19 @@ pub(crate) fn audit_and_reclaim() {
         let cells: &[AtomicU32] = &heap.named;
         let copy = existing_heap_copy(start, count);
         let first = heap.audited.load(Relaxed) % count;
-        let len = AUDIT.min(count - first);
+        let len = batch.min(count - first);
         heap.audited.store((first + len) % count, Relaxed);
-        sweep += count.div_ceil(AUDIT) + 1;
+        sweep += count.div_ceil(batch) + 1;
         all += process_runs(c, start, count, cells, copy, &[(first, len)], 512, 1024);
     });
     if all != 0 {
         STATS[TOLD].fetch_add(all, Relaxed);
     }
     if sweep != 0 {
-        let rest = 2 * sweep + 2;
+        let rest = (2 * sweep + 2).min(256);
         REST.store(rest, Relaxed);
         STEP.fetch_add(1, Relaxed);
-        c.reclaim(AUDIT, rest, c.long(rest));
+        c.reclaim(batch, rest, c.long(rest));
     }
 }
 
@@ -1426,10 +1749,22 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let tsharp = prevalidate
+        && vsharp.is_some()
+        && victory_shader::emit::records_tsharp()
+        && in_vsharp_region(to);
+    let null_tsharp = if tsharp {
+        crate::descriptor::host::tsharp_null_desc()
+    } else {
+        [0; 8]
+    };
+    let tsharp_byte_delta = victory_shader::emit::TSHARP_DELTA as usize * 32;
     let mirror = (prevalidate && vsharp.is_some()).then(MirrorSnapshot::capture);
     let total = bytes / 32;
     let mut buf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
+    let mut tbuf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
     let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
+    let tbuf_ptr = tbuf.as_mut_ptr().cast::<[u32; 8]>();
     let mut pos = 0usize;
     while pos < total {
         let batch = (total - pos).min(CHUNK);
@@ -1439,13 +1774,19 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
         unsafe { copy_slots(from + off, buf_ptr as usize, chunk_bytes) };
         // SAFETY: `copy_slots` just initialized `buf_ptr[..batch]`.
         let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, batch) };
-        for slot_words in slice {
+        for (k, slot_words) in slice.iter_mut().enumerate() {
             let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
             let resolved = if viewed(&head) {
                 resolve(c, &head)
             } else {
                 0
             };
+            if tsharp
+                && resolved != 0
+                && c.host.quick_key(resolved) != key_of(head[1], head[2])
+            {
+                c.host.mirror(resolved, c.handle(resolved), true);
+            }
             if prevalidate {
                 encode_card_slot_with(
                     slot_words,
@@ -1459,9 +1800,18 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
+            if tsharp {
+                let tdesc = read_canon_desc(slot_words[3], null_tsharp);
+                // SAFETY: `k < batch <= CHUNK`.
+                unsafe { tbuf_ptr.add(k).write(tdesc) };
+            }
         }
         // SAFETY: caller's bounds; `buf_ptr` does not overlap `to`.
         unsafe { copy_slots(buf_ptr as usize, to + off, chunk_bytes) };
+        if tsharp {
+            // SAFETY: `to` is inside `VSHARP_BASE..VSHARP_NULL`, so `+TSHARP_DELTA * 32` is mapped.
+            unsafe { copy_slots(tbuf_ptr as usize, to + tsharp_byte_delta + off, chunk_bytes) };
+        }
         pos += batch;
     }
 }
@@ -1485,9 +1835,21 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let tsharp = prevalidate
+        && vsharp.is_some()
+        && victory_shader::emit::records_tsharp()
+        && in_vsharp_region(to);
+    let null_tsharp = if tsharp {
+        crate::descriptor::host::tsharp_null_desc()
+    } else {
+        [0; 8]
+    };
+    let tsharp_byte_delta = victory_shader::emit::TSHARP_DELTA as usize * 32;
     let mirror = (prevalidate && vsharp.is_some()).then(MirrorSnapshot::capture);
     let mut buf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
+    let mut tbuf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
     let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
+    let tbuf_ptr = tbuf.as_mut_ptr().cast::<[u32; 8]>();
     let mut i = 0usize;
     while i < slots.len() {
         let first = slots[i].0;
@@ -1508,13 +1870,19 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
         unsafe { copy_slots(from + off, buf_ptr as usize, chunk_bytes) };
         // SAFETY: `copy_slots` just initialized `buf_ptr[..run]`.
         let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, run) };
-        for slot_words in slice {
+        for (k, slot_words) in slice.iter_mut().enumerate() {
             let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
             let resolved = if viewed(&head) {
                 resolve(c, &head)
             } else {
                 0
             };
+            if tsharp
+                && resolved != 0
+                && c.host.quick_key(resolved) != key_of(head[1], head[2])
+            {
+                c.host.mirror(resolved, c.handle(resolved), true);
+            }
             if prevalidate {
                 encode_card_slot_with(
                     slot_words,
@@ -1528,9 +1896,18 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
+            if tsharp {
+                let tdesc = read_canon_desc(slot_words[3], null_tsharp);
+                // SAFETY: `k < run <= CHUNK`.
+                unsafe { tbuf_ptr.add(k).write(tdesc) };
+            }
         }
         // SAFETY: `first + run <= n`; `buf_ptr` does not overlap `to`.
         unsafe { copy_slots(buf_ptr as usize, to + off, chunk_bytes) };
+        if tsharp {
+            // SAFETY: `to` is inside `VSHARP_BASE..VSHARP_NULL`, so `+TSHARP_DELTA * 32` is mapped.
+            unsafe { copy_slots(tbuf_ptr as usize, to + tsharp_byte_delta + off, chunk_bytes) };
+        }
         i += run;
     }
 }
@@ -1676,11 +2053,16 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
         let base_slot = victory_shader::emit::VSHARP_HEAP_BASE;
         let at = c.host.slot_cpu_ptr(base_slot);
         let room = max_slots as usize * 32;
+        let tsharp = victory_shader::emit::records_tsharp();
         if let Some(prev) = copy.as_ref()
             && prev.bytes > bytes
         {
             // Zero any shrunk tail so stale slots cannot survive.
             unsafe { std::ptr::write_bytes((at + bytes) as *mut u8, 0, prev.bytes - bytes) };
+            if tsharp {
+                let tdelta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+                unsafe { fill_tsharp_null(at + tdelta + bytes, prev.bytes - bytes) };
+            }
         }
         (
             at,
@@ -1715,8 +2097,16 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let tsharp = vsharp.is_some() && victory_shader::emit::records_tsharp();
+    let null_tsharp = if tsharp {
+        crate::descriptor::host::tsharp_null_desc()
+    } else {
+        [0; 8]
+    };
+    let tsharp_byte_delta = victory_shader::emit::TSHARP_DELTA as usize * 32;
     const CHUNK: usize = 64;
     let mut buf = [[0u32; 8]; CHUNK];
+    let mut tbuf = [[0u32; 8]; CHUNK];
     let mut pos = 0u32;
     while pos < count {
         let batch = (count - pos).min(CHUNK as u32) as usize;
@@ -1746,8 +2136,14 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
                 carry_ranges,
                 vsharp,
             );
+            if tsharp {
+                tbuf[k] = read_canon_desc(buf[k][3], null_tsharp);
+            }
         }
         unsafe { copy_slots(buf.as_ptr() as usize, at + off, chunk_bytes) };
+        if tsharp {
+            unsafe { copy_slots(tbuf.as_ptr() as usize, at + tsharp_byte_delta + off, chunk_bytes) };
+        }
         pos += batch as u32;
     }
     let words = [from, size, to, fallback];
@@ -1759,6 +2155,7 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
         mb = bytes >> 20,
         card,
         vsharp = victory_shader::emit::records_vsharp(),
+        tsharp,
         "records: the card reads the view heap's records in a copy on the card"
     );
     *copy = Some(HeapCopy {
@@ -2119,5 +2516,54 @@ mod tests {
         assert_eq!(&vtex[4..8], &[0, 0, 0, 0]);
         MIRROR_CHUNK_BYTES[chunk].store(prev_bytes, Release);
         MIRROR_CHUNK_VA[chunk].store(prev_va, Release);
+    }
+
+    #[test]
+    fn tsharp_lockfree_seqlock_and_dirty_bitset_propagation() {
+        assert_eq!(std::mem::size_of::<CanonTsharpSlot>(), 64);
+        let test_slot = SLOTS - 7;
+        let null = [0xDEAD_0001; 8];
+        let desc1 = [1, 2, 3, 4, 5, 6, 7, 8];
+        let desc2 = [9, 8, 7, 6, 5, 4, 3, 2];
+        let w = (test_slot >> 6) as usize;
+        let bit = 1u64 << (test_slot & 63);
+        let l1_bit = 1u64 << (w & 63);
+        assert_eq!(read_canon_desc(0, null), null);
+
+        // If Canon is already initialized by an earlier test in this process,
+        // `on_canon_descriptor_write` intentionally skips dirty-bitset marking
+        // when `refs == 0` (unreferenced slot). Verify that fast path, then
+        // bump `refs` so we also verify dirty-bitset marking on live slots.
+        let ready = READY.load(Acquire);
+        if ready != 0 {
+            // SAFETY: `READY` stores `&'static Canon` once initialized.
+            let c = unsafe { &*(ready as *const Canon) };
+            let prev_ref = c.refs[test_slot as usize].load(Acquire);
+            assert_eq!(prev_ref & !BUSY, 0);
+            TSHARP_DIRTY_CSLOTS[w].fetch_and(!bit, AcqRel);
+            on_canon_descriptor_write(test_slot, desc1);
+            assert_eq!(read_canon_desc(test_slot, null), desc1);
+            assert_eq!(TSHARP_DIRTY_CSLOTS[w].load(Acquire) & bit, 0);
+
+            c.refs[test_slot as usize].store(2, Release);
+            on_canon_descriptor_write(test_slot, desc2);
+            assert_eq!(read_canon_desc(test_slot, null), desc2);
+            assert!(TSHARP_ANY_DIRTY.load(Acquire));
+            assert_ne!(TSHARP_DIRTY_CSLOTS[w].load(Acquire) & bit, 0);
+            assert_ne!(TSHARP_DIRTY_L1[w >> 6].load(Acquire) & l1_bit, 0);
+            c.refs[test_slot as usize].store(prev_ref, Release);
+        } else {
+            on_canon_descriptor_write(test_slot, desc1);
+            assert_eq!(read_canon_desc(test_slot, null), desc1);
+            assert!(TSHARP_ANY_DIRTY.load(Acquire));
+            assert_ne!(TSHARP_DIRTY_CSLOTS[w].load(Acquire) & bit, 0);
+            on_canon_descriptor_write(test_slot, desc2);
+            assert_eq!(read_canon_desc(test_slot, null), desc2);
+        }
+        // Drain bit so we leave global dirty bitset clean for other tests.
+        TSHARP_DIRTY_CSLOTS[w].fetch_and(!bit, AcqRel);
+        if TSHARP_DIRTY_CSLOTS[w].load(Acquire) == 0 {
+            TSHARP_DIRTY_L1[w >> 6].fetch_and(!l1_bit, AcqRel);
+        }
     }
 }

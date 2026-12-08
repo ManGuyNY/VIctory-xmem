@@ -76,4 +76,8 @@
 //! 12: Stage 9 branchless LDS bounds, `v_mbcnt` constant-mask collapse,
 //! RDNA `trig_turns`, `legacy_mul` NIR `fmulz` + `legacy_fmad` hardware FTZ
 //! + `Bitcast`-aware `bounded`/`finite_nonzero`, and bitmask `emit_indices`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 12;
+//! 13: Stage 15 direct hardware `T#` texture & typed-buffer descriptors inside
+//! `HostHeap` (`TSHARP_BASE..TSHARP_TOTAL_SLOTS`, `+TSHARP_DELTA`) with
+//! entry-hoisted `umin(base >> 5, VSHARP_NULL)`, eliminating the
+//! `RECORDS_SELF -> heap_copy.word3 -> HostHeap[slot]` SMEM pointer chase.
+pub const FORK_TRANSLATOR_REVISION: u32 = 13;

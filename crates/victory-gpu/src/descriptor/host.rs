@@ -179,6 +179,10 @@ pub(crate) struct HostHeap {
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
     dynamic: u32,
     sampler: bool,
+    /// True only on `Canon::host` when `records_tsharp()` is active so
+    /// [`HostHeap::copy_to`] mirrors canonical 32-byte `T#` updates into
+    /// `records::on_canon_descriptor_write`.
+    canon_tsharp: std::sync::atomic::AtomicBool,
     /// Where the raw twins of the title's slots start
     /// (`victory_shader::emit::raw_views`; 0: there are none), and which of
     /// them are not null.
@@ -2308,6 +2312,7 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// Hardware raw buffer `V#` descriptor template `(dw1_hi, dw3)` probed once
 /// from RADV's `VK_EXT_descriptor_heap` layout when [`probe_view_limit`] runs.
 static VSHARP_TEMPLATE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+static TSHARP_NULL_DESC: std::sync::OnceLock<[u32; 8]> = std::sync::OnceLock::new();
 
 /// Probed `(dw1_hi, dw3)` fields for writing 16-byte raw buffer `V#`
 /// descriptors directly into `HostHeap[slot] + 16` (`records_vsharp()`).
@@ -2315,10 +2320,152 @@ pub(crate) fn vsharp_template() -> Option<(u32, u32)> {
     VSHARP_TEMPLATE.get().copied()
 }
 
+/// Probed 32-byte null texture `T#` descriptor (`null_view`) written to unused
+/// slots in the `TSHARP_BASE..TSHARP_TOTAL_SLOTS` mirror (`records_tsharp()`).
+pub(crate) fn tsharp_null_desc() -> [u32; 8] {
+    TSHARP_NULL_DESC.get().copied().unwrap_or([0; 8])
+}
+
 fn vsharp_wanted() -> bool {
     crate::records::copy_wanted()
         && victory_shader::emit::records_carry_ranges()
         && std::env::var_os("VICTORY_RECORDS_VSHARP").is_none_or(|v| v != "0")
+}
+
+fn tsharp_wanted() -> bool {
+    victory_shader::emit::records_vsharp()
+        && std::env::var_os("VICTORY_RECORDS_TSHARP").is_none_or(|v| v != "0")
+}
+
+/// Verifies at startup that CPU staging descriptor handles `(ptr & !31)` hold
+/// the exact 32-byte hardware `T#` descriptor copied by `CopyDescriptorsSimple`
+/// into a shader-visible `HostHeap` (`VK_EXT_descriptor_heap` on RADV), and
+/// returns the exact 8-dword null texture `T#` descriptor.
+fn probe_records_tsharp(host: &crate::host::Host) -> Option<[u32; 8]> {
+    const PROBE_SLOTS: u32 = 2;
+    // SAFETY: plain D3D12 queries and temporary resources dropped on return.
+    unsafe {
+        let step = host
+            .device
+            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if step != 32 {
+            return None;
+        }
+        let cpu_heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: PROBE_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .ok()?;
+        let gpu_heap: ID3D12DescriptorHeap = host
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: PROBE_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .ok()?;
+        let cpu0 = cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        let gpu0 = gpu_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+        if gpu0 & 31 != 0 {
+            return None;
+        }
+        let cpu_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu0 + (i * step) as usize,
+        };
+        let gpu_at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: gpu0 + (i * step) as usize,
+        };
+        let read8 = |ptr: usize| -> Option<[u32; 8]> {
+            let mut b = [0u8; 32];
+            crate::host::read_into(ptr as *const u8, &mut b).then(|| {
+                let mut w = [0u32; 8];
+                for i in 0..8 {
+                    w[i] = u32::from_le_bytes([
+                        b[i * 4],
+                        b[i * 4 + 1],
+                        b[i * 4 + 2],
+                        b[i * 4 + 3],
+                    ]);
+                }
+                w
+            })
+        };
+        // Slot 0: null 2D texture SRV (`null_view`).
+        let null_desc_in = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        host.device.CreateShaderResourceView(
+            None::<&ID3D12Resource>,
+            Some(&null_desc_in),
+            cpu_at(0),
+        );
+        host.device.CopyDescriptorsSimple(
+            1,
+            gpu_at(0),
+            cpu_at(0),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+        let null_cpu = read8(cpu_at(0).ptr & !31)?;
+        let null_gpu = read8(gpu_at(0).ptr)?;
+        if null_cpu != null_gpu {
+            return None;
+        }
+        // Slot 1: real 4x4 RGBA8 Texture2D SRV.
+        let mut tex: Option<ID3D12Resource> = None;
+        host.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 4,
+                    Height: 4,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut tex,
+            )
+            .ok()?;
+        let tex = tex?;
+        host.device
+            .CreateShaderResourceView(&tex, Some(&null_desc_in), cpu_at(1));
+        host.device.CopyDescriptorsSimple(
+            1,
+            gpu_at(1),
+            cpu_at(1),
+            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        );
+        let tex_cpu = read8(cpu_at(1).ptr & !31)?;
+        let tex_gpu = read8(gpu_at(1).ptr)?;
+        if tex_cpu != tex_gpu || tex_gpu == [0; 8] || tex_gpu == null_gpu {
+            return None;
+        }
+        Some(null_gpu)
+    }
 }
 
 /// Verifies at startup that shader-visible `CBV_SRV_UAV` heaps use 32-byte
@@ -2489,6 +2636,23 @@ pub(crate) fn probe_view_limit() {
                         dw3 = format_args!("{dw3:#010x}"),
                         "records: direct hardware V# buffer descriptors inside HostHeap"
                     );
+                    if tsharp_wanted() && fits(victory_shader::emit::TSHARP_TOTAL_SLOTS) {
+                        if let Some(null_desc) = probe_records_tsharp(host) {
+                            let _ = TSHARP_NULL_DESC.set(null_desc);
+                            victory_shader::emit::set_records_tsharp(true);
+                            tracing::info!(
+                                slots = victory_shader::emit::TSHARP_TOTAL_SLOTS,
+                                mb = (victory_shader::emit::TSHARP_TOTAL_SLOTS as u64 * 32) >> 20,
+                                null_w0 = format_args!("{:#010x}", null_desc[0]),
+                                null_w3 = format_args!("{:#010x}", null_desc[3]),
+                                "records: direct hardware T# texture/typed-buffer descriptors inside HostHeap"
+                            );
+                        } else {
+                            tracing::info!(
+                                "records: direct hardware T# probe declined; using record_slot fallback"
+                            );
+                        }
+                    }
                 } else {
                     tracing::info!(
                         "records: direct hardware V# probe declined; using carried-range fallback"
@@ -2582,7 +2746,10 @@ impl HostHeap {
             }
         } else {
             let vsharp = raw != 0 && victory_shader::emit::records_vsharp();
-            let size = if vsharp {
+            let tsharp = vsharp && victory_shader::emit::records_tsharp();
+            let size = if tsharp {
+                victory_shader::emit::TSHARP_TOTAL_SLOTS
+            } else if vsharp {
                 victory_shader::emit::VSHARP_TOTAL_SLOTS
             } else if raw == 0 {
                 null + 1
@@ -2649,6 +2816,7 @@ impl HostHeap {
             count,
             dynamic: extra,
             sampler,
+            canon_tsharp: std::sync::atomic::AtomicBool::new(false),
             raw,
             twins: (0..if raw == 0 { 0 } else { count + extra })
                 .map(|_| std::sync::atomic::AtomicBool::new(false))
@@ -2710,7 +2878,10 @@ impl HostHeap {
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
-        if !sampler && size == victory_shader::emit::VSHARP_TOTAL_SLOTS {
+        if !sampler
+            && (size == victory_shader::emit::VSHARP_TOTAL_SLOTS
+                || size == victory_shader::emit::TSHARP_TOTAL_SLOTS)
+        {
             let self_slot =
                 victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
             let mut redzone = [0u8; 16];
@@ -2748,8 +2919,15 @@ impl HostHeap {
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
         let Some(host) = host() else { return Ok(()) };
-        let vsharp_start = if !self.sampler && self.raw != 0 && victory_shader::emit::records_vsharp() {
+        let vsharp = !self.sampler && self.raw != 0 && victory_shader::emit::records_vsharp();
+        let tsharp = vsharp && victory_shader::emit::records_tsharp();
+        let vsharp_start = if vsharp {
             victory_shader::emit::VSHARP_BASE.min(total)
+        } else {
+            total
+        };
+        let tsharp_start = if tsharp {
+            victory_shader::emit::TSHARP_BASE.min(total)
         } else {
             total
         };
@@ -2798,12 +2976,38 @@ impl HostHeap {
                     done += n;
                 }
             }
-            if vsharp_start < total {
-                let bytes = (total - vsharp_start) as usize * self.step as usize;
+            if vsharp_start < tsharp_start {
+                let bytes = (tsharp_start - vsharp_start) as usize * self.step as usize;
                 std::ptr::write_bytes(self.cpu(vsharp_start).ptr as *mut u8, 0, bytes);
+            }
+            if tsharp_start < total {
+                null_view(start);
+                let mut filled = 1;
+                while filled < BLOCK {
+                    let n = filled.min(BLOCK - filled);
+                    host.device
+                        .CopyDescriptorsSimple(n, at(filled), start, kind);
+                    filled += n;
+                }
+                let mut done = tsharp_start;
+                while done < total {
+                    let n = BLOCK.min(total - done);
+                    host.device
+                        .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                    done += n;
+                }
             }
         }
         Ok(())
+    }
+
+    /// Marks this heap as `Canon::host` so canonical descriptor writes mirror
+    /// their 32-byte `T#` into `records::on_canon_descriptor_write`.
+    pub(crate) fn enable_canon_tsharp(&self) {
+        if !self.sampler && victory_shader::emit::records_tsharp() {
+            self.canon_tsharp
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// A plain point sampler at slot `index`, for sampler slots without a
@@ -4526,7 +4730,16 @@ impl HostHeap {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
+        let mirror_tsharp = which == 0
+            && !self.sampler
+            && self.canon_tsharp.load(std::sync::atomic::Ordering::Relaxed)
+            && to < crate::records::SLOTS;
         let (Some(from), Some(host)) = (staged(self.sampler, which), host()) else {
+            if mirror_tsharp {
+                // SAFETY: descriptor was made in place at `self.cpu(to)`.
+                let desc = unsafe { ((self.cpu(to).ptr & !31) as *const [u32; 8]).read() };
+                crate::records::on_canon_descriptor_write(to, desc);
+            }
             return; // made in place
         };
         let kind = if self.sampler {
@@ -4539,6 +4752,12 @@ impl HostHeap {
             host.device
                 .CopyDescriptorsSimple(1, self.cpu(to), from, kind)
         };
+        if mirror_tsharp {
+            // SAFETY: `probe_records_tsharp` verified `(from.ptr & !31)` holds the
+            // exact 32-byte hardware descriptor copied by `CopyDescriptorsSimple`.
+            let desc = unsafe { ((from.ptr & !31) as *const [u32; 8]).read() };
+            crate::records::on_canon_descriptor_write(to, desc);
+        }
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -7724,15 +7943,44 @@ mod tests {
             let self_slot =
                 victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS + 2;
             let self_vsharp = heap.read_raw_vsharp(self_slot).expect("RECORDS_SELF V#");
-            assert_eq!(
-                self_vsharp[2],
-                victory_shader::emit::VSHARP_TOTAL_SLOTS * 32
-            );
+            let expected_slots = if victory_shader::emit::records_tsharp() {
+                victory_shader::emit::TSHARP_TOTAL_SLOTS
+            } else {
+                victory_shader::emit::VSHARP_TOTAL_SLOTS
+            };
+            assert_eq!(self_vsharp[2], expected_slots * 32);
             assert_eq!(self_vsharp[3], dw3);
             let null_vsharp = heap
                 .read_raw_vsharp(victory_shader::emit::VSHARP_NULL)
                 .expect("VSHARP_NULL");
             assert_eq!(null_vsharp, [0, 0, 0, 0]);
+        }
+    }
+
+    /// On RADV with `VK_EXT_descriptor_heap`, `probe_records_tsharp` verifies
+    /// CPU staging `(ptr & !31)` matches `HostHeap` 32-byte `T#` descriptors
+    /// and `HostHeap::fill_null` fills `TSHARP_NULL..TSHARP_TOTAL_SLOTS` with
+    /// the probed `tsharp_null_desc()`.
+    #[test]
+    fn records_tsharp_probe_and_null_descriptor_safe() {
+        let Some(_host) = host() else {
+            return; // no host GPU here
+        };
+        probe_view_limit();
+        if victory_shader::emit::records_tsharp() {
+            let expected_null = tsharp_null_desc();
+            let heap = HostHeap::new(false, 4).expect("tsharp HostHeap");
+            // SAFETY: `TSHARP_NULL` is inside the mapped `TSHARP_TOTAL_SLOTS` heap.
+            let got = unsafe {
+                (heap.slot_cpu_ptr(victory_shader::emit::TSHARP_NULL) as *const [u32; 8]).read()
+            };
+            assert_eq!(got, expected_null);
+            let got_tail = unsafe {
+                (heap.slot_cpu_ptr(victory_shader::emit::TSHARP_TOTAL_SLOTS - 1)
+                    as *const [u32; 8])
+                    .read()
+            };
+            assert_eq!(got_tail, expected_null);
         }
     }
 
