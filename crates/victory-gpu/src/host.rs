@@ -1892,7 +1892,11 @@ impl JointBefore {
         Self {
             draws: before.iter().any(|l| l.had_draws()),
             copies: before.iter().any(|l| l.had_copies()),
-            after_pfp: after.iter().any(|l| l.had_draws() || l.had_indirect()),
+            // Indirect argument buffers are read by our compute clamp shaders
+            // (covered by `ALL_SHADING` / `SHADER_RESOURCE`, followed by
+            // `waits::CLAMPED` `PFP_SYNC_ME`), so joints only need PFP sync
+            // when a subsequent list runs graphics draws (index buffers / RTAS).
+            after_pfp: after.iter().any(|l| l.had_draws()),
         }
     }
 }
@@ -1948,10 +1952,8 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, before: JointBefo
             | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
         if before.after_pfp {
             sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0
-                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
-            access_after |=
-                D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0;
+            access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
         }
         let barrier = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sync_before),
@@ -5751,6 +5753,7 @@ impl HostList {
     }
 
     /// Whether this list recorded any indirect execution since reset.
+    #[allow(dead_code)]
     pub(crate) fn had_indirect(&self) -> bool {
         self.had_indirect.load(Ordering::Relaxed)
     }

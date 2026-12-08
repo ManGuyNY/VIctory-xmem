@@ -214,6 +214,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 }
                 // Between the rounds asked for, while submissions come.
                 let mut last = crate::clock::Instant::now();
+                let mut last_audit_frame = 0u64;
                 loop {
                     let mut r = rounds();
                     let mut asked = r.0 != r.1;
@@ -235,16 +236,37 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         }
                     }
                     drop(r);
-                    let _over = asked.then(|| {
-                        last = crate::clock::Instant::now();
-                        Over
-                    });
-                    let _round = crate::timeline::span(if asked {
-                        "the heaps' records, for a submission"
-                    } else {
-                        "the heaps' records, early"
-                    });
-                    let _ = std::panic::catch_unwind(|| crate::records::round(asked));
+                    {
+                        let _over = asked.then(|| {
+                            last = crate::clock::Instant::now();
+                            Over
+                        });
+                        let _round = crate::timeline::span(if asked {
+                            "the heaps' records, for a submission"
+                        } else {
+                            "the heaps' records, early"
+                        });
+                        let _ = std::panic::catch_unwind(crate::records::round_dirty);
+                    }
+                    // `_over` has already woken the submitting lane; run the
+                    // periodic 8,192-slot audit + canonical slot reclaim off the
+                    // critical path (at most once per frame when idle, or every
+                    // 4 frames if submissions arrive back-to-back).
+                    if asked {
+                        let cur_frame = crate::frame::current();
+                        let idle = {
+                            let r = rounds();
+                            r.0 == r.1
+                        };
+                        if (cur_frame != last_audit_frame && idle)
+                            || cur_frame.saturating_sub(last_audit_frame) >= 4
+                        {
+                            last_audit_frame = cur_frame;
+                            let _audit =
+                                crate::timeline::span("the heaps' records, audit & reclaim");
+                            let _ = std::panic::catch_unwind(crate::records::audit_and_reclaim);
+                        }
+                    }
                 }
             });
         if let Err(e) = made {

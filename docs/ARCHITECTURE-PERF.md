@@ -5030,6 +5030,49 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - **Where expectation missed (critical insight for Stage 10):** 1% low dipped (`31.4 -> 29.9 FPS`, `5` frames `> 50 ms`, `longest = 70.0 ms`) despite zero CPU/runtime changes because high-streaming windows (`texture_mb = 7.8–10.3 MB/f`, `preparing_ms = 4.6–5.1 ms`, `heaps' records = 1.6–1.7 ms`, `refresh = 2.4 ms`) pushed CPU-visible non-wait time to **`17.2–19.0 ms/f`** (`gpu_wait` down to `4.3 ms`, `busy_percent` dipping to `95.8%` on the `70.0 ms` spike).
 - **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Now shifting to **Stage 10** (targeting BOTH the **`preparing_ms` / `heaps' records` / `refresh` / `127` clamp-pass / `766` prelude-barrier** CPU+GPU bottlenecks that drive `1% low` and heavy-scene frame times) + **mandatory Visual Regression Check #2**!
 
+### Stage 10 (Kept — Scoped `COMMON` Texture Barriers, Double `PFP_SYNC_ME` Elimination, `COPY`/`CLEAR_UAV` Enhanced Barriers, Off-Critical-Path `records` Audit/Reclaim) & Visual Regression Check #2
+- **What changed (no translator/shader change, pinned `RADV_BUILD_ID` unchanged — reused all `99,855` warmed pipelines):**
+  1. **Scoped `D3D12_RESOURCE_STATE_COMMON` on textures (`deps/vkd3d/libs/vkd3d/command.c`, `patches/vkd3d.patch`, `deps/mesa/src/amd/vulkan/radv_cmd_buffer.c`, `patches/mesa.patch`):**
+     - Replaced `ALL_COMMANDS + MEMORY_READ|MEMORY_WRITE` for non-staging D3D12 textures in `vk_access_and_stage_flags_from_d3d12_resource_state` with exact flag-derived stages/accesses (`COPY_BIT` + `TRANSFER_READ|WRITE`, plus `queue_shader_stages / SHADER_READ` unless `DENY_SHADER_RESOURCE`, `SHADER_WRITE | CLEAR_BIT` only if `ALLOW_UNORDERED_ACCESS`, and `COLOR_ATTACHMENT` / `DEPTH_STENCIL` only if `ALLOW_RENDER_TARGET` / `ALLOW_DEPTH_STENCIL`).
+     - Guarded `radv_src_access_flush_impl` (`radv_cmd_buffer.c:8053`, `8084`) so non-renderable non-storage images never emit `AC_BARRIER_SYNC_AND_INV_CB`/`DB`/`INV_L2` from expanded `SHADER_STORAGE_WRITE_BIT` and images never emit `AC_BARRIER_WB_L2` from `TRANSFORM_FEEDBACK_WRITE`. Eliminates bogus `CB_EOP`/`DB_EOP`/`WB_L2`/`INV_L2` and `pws_acquire_point = PFP` on non-renderable texture transitions with zero extra IB size or CPU prep.
+  2. **Eliminate redundant double `PFP_SYNC_ME` on indirect-argument barriers & promote buffer `COPY` / `CLEAR_UAV` out of `OPT_UNNAMED` (`crates/victory-gpu/src/{waits.rs, list.rs, host.rs}`):**
+     - Because 100% of title indirect argument buffers are read by our compute clamp shaders (which immediately emit `waits::CLAMPED` `COMPUTE -> EXECUTE_INDIRECT` `PFP_SYNC_ME`), `waits::after_barrier`, `waits::after_war_barrier`, `list.rs` `buf_uav`, and `host.rs::record_joint` now synchronize `finals()` / indirect buffers to `COMPUTE_SHADING / SHADER_RESOURCE` without emitting a redundant front-end `EXECUTE_INDIRECT` `PFP_SYNC_ME` (or triggering `vkd3d`'s `observes_indirect_argument_barrier` stream split), while preserving `INDEX_INPUT` whenever draws or index buffers follow.
+     - Promoted buffer `COPY` (`0x200`) and `CLEAR_UNORDERED_ACCESS_VIEW` (`0x8000`) title barrier groups out of `OPT_UNNAMED` legacy `UAV_BARRIER` (slashing `unnamed` from `25.0/f -> 2.2/f`, `-91%`!).
+  3. **Off-critical-path `records::audit_and_reclaim` & lock-free `told_at_words` fast path (`crates/victory-gpu/src/{records.rs, descriptor.rs}`):**
+     - Fast-pathed unchanged live slots in `told_at_words` (`cur != 0 && keys[cur] == key` -> immediate return without `resolve`/Acquire/`places`/shard lookup).
+     - Split `records::round` into `round_dirty()` (runs on the submission critical path with `(256, 512)` worker fanout before `Over::drop()` wakes the submitting thread) and `audit_and_reclaim()` (runs after `Over::drop()` wakes the submitting lane, at most once per frame when idle or bounded every 4 frames), removing `9.7×/f` synchronous `8,192`-slot audits + `reclaim` from `drop(heaps_synced)`.
+- **Offline verification:**
+  - Rebuilt `vkd3d`, `mesa` (exact same `RADV_BUILD_ID`), `victory`, and `victory-gpu` tests.
+  - Tests: `victory-gpu` **436 passed / 5 of exact 6 known failed** (all new `waits` `finals` / `buf_copy` / `clear_uav` tests passed), `um` card test **passed** (`24.09 s`).
+- **Measured 2-Min BuildWatch 1440p `downtown` Run (`20261208-114346-nort-buildwatch`, `play-bench-nort-buildwatch-stage10.log`, `samples-20261208-114346.csv`, exact 90 s window `10:45:23..10:46:53`):**
+
+| Metric (90 s measured, 1440p FSR 4 Quality, RT off) | Baseline `f31bd1a` (`034239`) | Stage 8 (`102223`) | Stage 9 (`112134`) | **Stage 10 (`114346`)** | Delta vs. Stage 9 | Delta vs. Baseline |
+|---|---:|---:|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `41.6 / 29.0 / 24.2` | `45.4 / 31.4 / 24.4` | `45.2 / 29.9 / 19.6` | **`46.3 / 31.5 / 20.2`** | **`+1.1 / +1.6 / +0.6`** | **`+4.7 / +2.5`** |
+| Bench `avg_ms` norm `@ 6,500` dr (`ms` / `FPS`) | `24.60 ms` (`40.65`) | `21.45 ms` (`46.62`) | `21.15 ms` (`47.28`) | **`21.00 ms` (`47.62`)** | **`-0.15 ms` (`+0.34 FPS`)** | **`-3.60 ms` (`+6.97 FPS`)** |
+| 90 s `clock` mean norm `@ 6,500` dr (`ms` / `FPS`) | `24.47 ms` (`40.87`) | `21.70 ms` (`46.09`) | `21.31 ms` (`46.93`) | **`21.27 ms` (`47.01`)** | **`-0.04 ms` (`+0.08 FPS`)** | **`-3.20 ms` (`+6.14 FPS`)** |
+| Frame-time `p50 / p90 / p95 / p99 / longest` (ms) | `23.5 / 28.1 / 29.4 / 34.4 / 69.6` | `21.8 / 25.7 / 27.1 / 31.8 / 48.6` | `21.6 / 25.9 / 27.5 / 33.5 / 70.0` | **`21.1 / 25.6 / 27.0 / 31.8 / 65.3`** | **`-0.5 / -0.3 / -0.5 / -1.7 / -4.7`** | **`-2.4 / -2.5 / -2.4 / -2.6 / -4.3`** |
+| 90 s `clock` worst 1 s (FPS / ms) | `33.9` (`29.52 ms`) | `37.04` (`27.00 ms`) | `37.61` (`26.59 ms`) | **`38.2` (`26.15 ms`)** | **`+0.6 FPS` (`-0.44 ms`)** | **`+4.3 FPS` (`-3.37 ms`)** |
+| `preparing_ms` / `heaps_waited` / `records_told` | `3.92 ms` / — / — | `3.66 ms` / `~1.4 ms` / — | `3.94 ms` / `~1.45 ms` / `184k` | **`3.37 ms` / `1.21 ms` / `139k`** | **`-0.57 ms / -0.24 ms / -45k`** | **`-0.55 ms` prep** |
+| `waits` `unnamed` / `buf-only` (per frame) | — | — | `25.0 / 486` | **`2.2 / 521`** | **`-22.8 (-91%) / +35`** | — |
+| `draws/f` & `4–6k / 6–8k / 8–10k` (FPS) | `6,031` (`43.6 / 40.9 / 36.0`) | `6,981` (`50.5 / 45.6 / 40.6`) | `7,297` (`46.1 / 44.8 / 41.2`) | **`6,992` (`53.0 / 46.5 / 40.5`)** | **`+2.5 / +0.9` vs Stage 8** | **`+9.4 / +5.6 / +4.5`** |
+| `sysfs power_w / gpu_busy` & Peak `VRAM / RAM` | — / `15.1 / 4.7 GB` | `178.6 W / 97.6%` / `15.2 / 4.3` | `175.3 W / 97.3%` / `15.1 / 4.3` | **`176.0 W / 97.4%` / `15.2 / 4.3`** | stable | **`-0.4 GB RAM`** |
+| Errors / GPUVM Faults / Clock gaps `>1.4s` | `0 / 0 / 0` | `0 / 0 / 0` | `0 / 0 / 0` | **`0 / 0 / 0`** (`5` cabin PSO misses) | clean | clean |
+
+- **Additional telemetry (`10:45:23..10:46:53`):** `0` clock gaps `> 1.4 s`, `card busy = 99.6%` (`sclk = 2,726 MHz`, `mem_busy = 10.9%`), `picked_textures` `longest_touch_wait_ms / settle / page_move = 0.00 / 0.00 / 0.00 ms`, `longest_print_parts_ms` max `3.10 ms` (mean `1.67 ms`), `texture_late` window means: `written_to_shown = 11.03 ms` (`0` > 50 ms), `sharper_level = 31.75 ms` (`0` > 50 ms), `new_texture = 32.77 ms` (`0` > 50 ms). Notice the 5 first-use interior-cabin PSO misses at `10:46:31` occurred in a single `100 ms` burst when the camera temporarily clipped inside the car cabin (`longest_ms` was still driven by earlier `10:45:30` `65.3 ms` and `10:46:20` `57.5 ms` `busy_percent = 94.1%` CPU spikes).
+- **Visual Regression Check #2 (Stage 10 — PASS):**
+  - Direct visual inspection of `20261208-114346-nort-buildwatch/screenshot.png` (car cabin interior + downtown skyline + bay + clouds at `48.9 FPS / 7,151 draws/f / 6.3 ms GPU wait`) alongside Stage 9 `112134` (marina/yachts/buildings/palms/car) and Stage 8 `102223`: clean geometry, crisp shadows and lighting, smooth glass/skyline reflections, zero missing meshes, zero flicker or NaN blocks.
+  - Automated non-HUD pixel audit (`2560x1440`, `y=420..1360`):
+    - Baseline `034239`: `lum_mean=81.3`, `p5/p50/p95 = 51.5 / 62.8 / 196.8`, `mag=0.0000%`, `cyn=0.0000%`, `blk=0.0000%`, `wht=0.0184%`.
+    - Stage 8 `102223`: `lum_mean=85.4`, `p5/p50/p95 = 21.3 / 68.8 / 200.1`, `mag=0.0000%`, `cyn=0.0000%`, `blk=0.0000%`, `wht=0.0004%`.
+    - Stage 9 `112134`: `lum_mean=104.3`, `p5/p50/p95 = 26.3 / 93.3 / 211.5`, `mag=0.0000%`, `cyn=0.0000%`, `blk=0.0000%`, `wht=0.0081%`.
+    - Stage 10 `114346`: `lum_mean=47.4` (car interior shadow), `p5/p50/p95 = 2.3 / 14.3 / 199.0`, `mag=0.0000%`, `cyn=0.0000%`, `blk=0.0076%`, `wht=0.0000%`.
+- **Expectation vs. measured:**
+  - `Average FPS` jumped **`+1.1 FPS`** (`45.2 -> 46.3 FPS`; **`+0.9 FPS` vs Stage 8 at identical `~6,990` draws/f**!), median `p50` fell **`-0.5 ms`** (`21.6 -> 21.1 ms`), 90 s clock worst 1 s hit a new high of **`38.2 FPS (26.15 ms)`**, `preparing_ms` fell **`-0.57 ms`** (`3.94 -> 3.37 ms`), and `waits unnamed` collapsed **`-91%`** (`25.0 -> 2.2/f`)!
+  - **Where expectation missed (pointing directly to Stage 11!):** `heaps_waited` dropped less than expected (`1.45 -> 1.21 ms` vs expected `0.4–0.7 ms`) and `records_told` was still `139k/f` (meaning ~`131k/f` are dirty slots marked by `port_descriptors` every frame!), and `1% low` hit `31.5 FPS` (`0.5 FPS` shy of `32.0`) due to 4 isolated `51–65 ms` CPU-idle spikes (`10:46:20` `idle_ms=1.35`, `busy_percent=94.1%`).
+- **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Now at **`46.3 FPS` avg (`47.62` norm@6.5k, only `0.3 FPS` shy of `46.6` raw!)** and **`31.5 FPS` 1% low (only `0.5 FPS` shy of `32.0`!)** — **one strong Stage 11 pushes us cleanly past BOTH targets with room to spare for the 6-min completion gate!**
+
+
 
 
 

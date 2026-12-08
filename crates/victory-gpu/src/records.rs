@@ -930,6 +930,12 @@ fn told_at_words(c: &Canon, cell: &AtomicU32, words: &[u32; 4]) -> (u32, u64, u6
     let mut slot = 0;
     if viewed {
         let key = key_of(words[1], words[2]);
+        // Fast path: `cell` already holds a live refcount on `cur` (`refs[cur] >= 1`),
+        // so `reclaim` cannot free or reuse `cur`; matching `keys[cur] == key` proves
+        // `resolve(c, words) == cur` without Acquire/places/shard lookups.
+        if cur != 0 && c.keys.get(cur as usize).is_some_and(|k| k.load(Relaxed) == key) {
+            return (cur, 0, 0);
+        }
         slot = resolve(c, words);
         if slot == cur {
             return (slot, 0, 0);
@@ -1022,16 +1028,123 @@ pub(crate) fn canon_ref_count(slot: u32) -> u32 {
         .map_or(0, |r| r.load(Acquire) & !BUSY)
 }
 
-pub(crate) fn round(required: bool) {
+fn process_runs(
+    c: &Canon,
+    start: u64,
+    count: u32,
+    cells: &[AtomicU32],
+    copy: Option<usize>,
+    runs: &[(u32, u32)],
+    max_run: u32,
+    target_job: u32,
+) -> u64 {
+    let told: u64 = runs.iter().map(|&(_, n)| u64::from(n)).sum();
+    if told == 0 {
+        return 0;
+    }
+    let records_base = victory_shader::emit::records();
+    let slot_limit = victory_shader::emit::view_heap_limit();
+    let carry_ranges = victory_shader::emit::records_carry_ranges();
+    let vsharp = vsharp_encode_ctx();
+    let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
+    let (split, jobs) = partition_runs(runs, count, max_run, target_job);
+    const CHUNK: usize = 64;
+    crate::jobs::each_view(true, jobs.len(), &|n| {
+        let (mut moved, mut stood) = (0u64, 0u64);
+        let mut buf = [[0u32; 8]; CHUNK];
+        let (j_start, j_end) = jobs[n];
+        for &(first, len) in &split[j_start..j_end] {
+            let end = (first + len).min(count);
+            if let Some(at) = copy {
+                let mut pos = first;
+                while pos < end {
+                    let batch = (end - pos).min(CHUNK as u32) as usize;
+                    let off = pos as usize * 32;
+                    let bytes = batch * 32;
+                    // 1. Copy title slots into L1-resident stack buffer (single read of title RAM).
+                    // SAFETY: title heap holds `count` 32-byte slots; `buf` holds `CHUNK`.
+                    unsafe {
+                        copy_slots((start as usize) + off, buf.as_mut_ptr() as usize, bytes)
+                    };
+                    // 2. Resolve, refcount & pre-validate card slots in L1 RAM
+                    //    (zero WC ReBAR writes interleaved with atomics).
+                    for k in 0..batch {
+                        let index = pos as usize + k;
+                        let resolved = if let Some(cell) = cells.get(index) {
+                            if buf[k][0] != VIEW_TAG {
+                                if cell.load(Relaxed) != 0 {
+                                    let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
+                                    let (_, m, s) = told_at_words(c, cell, &head);
+                                    moved += m;
+                                    stood += s;
+                                }
+                                0
+                            } else {
+                                let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
+                                let (resolved, m, s) = told_at_words(c, cell, &head);
+                                moved += m;
+                                stood += s;
+                                resolved
+                            }
+                        } else {
+                            0
+                        };
+                        encode_card_slot(
+                            &mut buf[k],
+                            resolved,
+                            records_base,
+                            slot_limit,
+                            carry_ranges,
+                            vsharp_ref,
+                        );
+                    }
+                    // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
+                    // SAFETY: `at + off` spans `bytes` inside `heap_copy` and does not overlap `buf`.
+                    unsafe { copy_slots(buf.as_ptr() as usize, at + off, bytes) };
+                    pos += batch as u32;
+                }
+            } else {
+                for index in first..end {
+                    if let Some(cell) = cells.get(index as usize) {
+                        let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
+                        moved += m;
+                        stood += s;
+                    }
+                }
+            }
+        }
+        if moved != 0 {
+            STATS[MOVED].fetch_add(moved, Relaxed);
+        }
+        if stood != 0 {
+            STATS[STOOD].fetch_add(stood, Relaxed);
+        }
+    });
+    told
+}
+
+fn existing_heap_copy(start: u64, count: u32) -> Option<usize> {
+    if !copy_wanted() {
+        return None;
+    }
+    let bytes = count as usize * 32;
+    let copy = HEAP_COPY.lock().unwrap_or_else(|e| e.into_inner());
+    copy.as_ref()
+        .filter(|hc| hc.start == start && hc.bytes == bytes)
+        .map(|hc| hc.at)
+}
+
+/// Syncs only the dirty descriptor runs marked since the last round (plus any
+/// full `RESYNC_HEAP_COPY` after a newly mirrored `um` chunk). Runs on the
+/// submission critical path before waking the submitting lane.
+pub(crate) fn round_dirty() {
     let c = canon();
     c.host.invalidate_reused(crate::frame::current());
     let mut all = 0u64;
-    let mut sweep = 0u32;
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
         let taken = crate::port_descriptors::take(start);
         let cells: &[AtomicU32] = &heap.named;
-        // The heap whose slots are marked: its copy on the card, if kept.
         let copy = taken
             .is_some()
             .then(|| heap_copy(c, start, count, cells))
@@ -1040,95 +1153,37 @@ pub(crate) fn round(required: bool) {
         if copy.is_some() && count != 0 && RESYNC_HEAP_COPY.swap(false, AcqRel) {
             runs.clear();
             runs.push((0, count));
-        } else if required && count != 0 {
-            let first = heap.audited.load(Relaxed) % count;
-            let len = AUDIT.min(count - first);
-            heap.audited.store((first + len) % count, Relaxed);
-            push_non_overlapping(&mut runs, first, len);
-            sweep += count.div_ceil(AUDIT) + 1;
         }
-        all += runs.iter().map(|&(_, n)| u64::from(n)).sum::<u64>();
-        let records_base = victory_shader::emit::records();
-        let slot_limit = victory_shader::emit::view_heap_limit();
-        let carry_ranges = victory_shader::emit::records_carry_ranges();
-        let vsharp = vsharp_encode_ctx();
-        let vsharp_ref = vsharp.as_ref().map(|(ch, hi, d3)| (ch, *hi, *d3));
-        let (split, jobs) = partition_runs(&runs, count, 512, 1024);
-        const CHUNK: usize = 64;
-        crate::jobs::each_view(true, jobs.len(), &|n| {
-            let (mut moved, mut stood) = (0u64, 0u64);
-            let mut buf = [[0u32; 8]; CHUNK];
-            let (j_start, j_end) = jobs[n];
-            for &(first, len) in &split[j_start..j_end] {
-                let end = (first + len).min(count);
-                if let Some(at) = copy {
-                    let mut pos = first;
-                    while pos < end {
-                        let batch = (end - pos).min(CHUNK as u32) as usize;
-                        let off = pos as usize * 32;
-                        let bytes = batch * 32;
-                        // 1. Copy title slots into L1-resident stack buffer (single read of title RAM).
-                        // SAFETY: title heap holds `count` 32-byte slots; `buf` holds `CHUNK`.
-                        unsafe {
-                            copy_slots((start as usize) + off, buf.as_mut_ptr() as usize, bytes)
-                        };
-                        // 2. Resolve, refcount & pre-validate card slots in L1 RAM
-                        //    (zero WC ReBAR writes interleaved with atomics).
-                        for k in 0..batch {
-                            let index = pos as usize + k;
-                            let resolved = if let Some(cell) = cells.get(index) {
-                                if buf[k][0] != VIEW_TAG {
-                                    if cell.load(Relaxed) != 0 {
-                                        let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
-                                        let (_, m, s) = told_at_words(c, cell, &head);
-                                        moved += m;
-                                        stood += s;
-                                    }
-                                    0
-                                } else {
-                                    let head = [buf[k][0], buf[k][1], buf[k][2], buf[k][3]];
-                                    let (resolved, m, s) = told_at_words(c, cell, &head);
-                                    moved += m;
-                                    stood += s;
-                                    resolved
-                                }
-                            } else {
-                                0
-                            };
-                            encode_card_slot(
-                                &mut buf[k],
-                                resolved,
-                                records_base,
-                                slot_limit,
-                                carry_ranges,
-                                vsharp_ref,
-                            );
-                        }
-                        // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
-                        // SAFETY: `at + off` spans `bytes` inside `heap_copy` and does not overlap `buf`.
-                        unsafe { copy_slots(buf.as_ptr() as usize, at + off, bytes) };
-                        pos += batch as u32;
-                    }
-                } else {
-                    for index in first..end {
-                        if let Some(cell) = cells.get(index as usize) {
-                            let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
-                            moved += m;
-                            stood += s;
-                        }
-                    }
-                }
-            }
-            if moved != 0 {
-                STATS[MOVED].fetch_add(moved, Relaxed);
-            }
-            if stood != 0 {
-                STATS[STOOD].fetch_add(stood, Relaxed);
-            }
-        });
+        all += process_runs(c, start, count, cells, copy, &runs, 256, 512);
     });
-    STATS[TOLD].fetch_add(all, Relaxed);
-    if required && sweep != 0 {
+    if all != 0 {
+        STATS[TOLD].fetch_add(all, Relaxed);
+    }
+}
+
+/// Background periodic `AUDIT` sweep and canonical slot reclamation, run after
+/// waking the submitting lane so it never stalls `drop(heaps_synced)`.
+pub(crate) fn audit_and_reclaim() {
+    let c = canon();
+    let mut all = 0u64;
+    let mut sweep = 0u32;
+    crate::descriptor::title_view_heaps(|heap| {
+        let (start, count) = (heap.start, heap.count());
+        if count == 0 {
+            return;
+        }
+        let cells: &[AtomicU32] = &heap.named;
+        let copy = existing_heap_copy(start, count);
+        let first = heap.audited.load(Relaxed) % count;
+        let len = AUDIT.min(count - first);
+        heap.audited.store((first + len) % count, Relaxed);
+        sweep += count.div_ceil(AUDIT) + 1;
+        all += process_runs(c, start, count, cells, copy, &[(first, len)], 512, 1024);
+    });
+    if all != 0 {
+        STATS[TOLD].fetch_add(all, Relaxed);
+    }
+    if sweep != 0 {
         let rest = 2 * sweep + 2;
         REST.store(rest, Relaxed);
         STEP.fetch_add(1, Relaxed);
@@ -1139,6 +1194,7 @@ pub(crate) fn round(required: bool) {
 /// Appends the parts of `[first, first + len)` that do not overlap the sorted,
 /// disjoint dirty runs already in `runs`, so parallel workers in `round()`
 /// never race on the same slot index.
+#[cfg(test)]
 fn push_non_overlapping(runs: &mut Vec<(u32, u32)>, first: u32, len: u32) {
     let end = first.saturating_add(len);
     if first >= end {
