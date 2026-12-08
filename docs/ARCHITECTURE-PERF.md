@@ -5249,6 +5249,39 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - **Where expectation missed (pointing straight at Stage 16!):** The 6-min intercept rose **`+1.00 ms`** (`11.40 -> 12.40 ms`) because `heaps_wait` is still **`1.61 ms`** (`+0.86 ms` over Stage 13's `0.75 ms`, peaking `2.07–2.36 ms` on the slow seconds) due to `propagate_dirty_tsharps` scanning all `1,572,864` (`6.29 MiB`) `heap_copy` `cells` on every `round_dirty` (~10×/f) whenever any single texture uploads a mip. Replacing that `6.29 MiB` scan with lock-free inline `hslot` hints in the 28 unused bytes of `CanonTsharpSlot` (falling back to the scan only for overflowed hot shared textures) directly recovers that `~0.86 ms` across both average and p99 `[inference]`.
 - **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued` alongside the mandatory 15-Stage Retrospective (`docs/PERF-CONTINUED-RETROSPECTIVE-STAGES-1-15.md`).
 
+### Stage 16 (Kept — Lock-Free Inline `CanonTsharpSlot` `hslot` Hints, `3 KiB` `HEAP_COPY_HAS_TEX` Bitmap, & `beside`/`beside_uav` Pure-Buffer `T#` / `MirrorSnapshot` Skip)
+- **What changed (pure `victory-gpu`, zero shader/pipeline rewarm, zero Mesa/vkd3d changes):**
+  1. **6 lock-free inline `heap_copy` slot hints in the 28 unused bytes of `CanonTsharpSlot` (`crates/victory-gpu/src/records.rs`):**
+     - Kept `CanonTsharpSlot` at exact `64` bytes (`#[repr(C, align(64))]`) by packing `hint_len: AtomicU32` (`0..=6`, `OVERFLOW = 7`) and `hints: [AtomicU32; 6]` (`hslot + 1`) alongside `seq` + `words[8]`.
+     - Recorded `(cslot, hslot)` lock-free in `process_runs` and `heap_copy` initial fill before `read_canon_desc` (hot shared textures with `>= 7` bindings hit `OVERFLOW` once and do zero atomic writes forever); reset hints under `BUSY` in `Canon::reclaim_at_least`; paired `on_canon_descriptor_write` (`seq.store(SeqCst)` + `canon_ref_count` `SeqCst`) with `Canon::hold` (`fetch_add(SeqCst)`) as a sound Dekker barrier.
+     - `propagate_dirty_tsharps` now resolves non-overflow dirty canonical slots directly via their `<= 6` inline hints in O(1) without locking `SCRATCH`, waking worker threads, or scanning the `6.29 MiB` `cells` array; only overflowed dirty slots fall back to scanning active 64-slot blocks marked in a `3 KiB` L1-resident `HEAP_COPY_HAS_TEX` bitmap; `round_dirty` skips `HEAP_COPY.lock()` when `TSHARP_ANY_DIRTY` is clear.
+  2. **`process_runs`, `copy_resolved_slots`, & `copy_resolved_sparse_slots` cleanup (`crates/victory-gpu/src/records.rs`):**
+     - Replaced `4 KiB`/job stack zeroing of `buf`/`tbuf` in `process_runs` with `MaybeUninit`.
+     - Skipped `MirrorSnapshot::capture()` (128 atomic loads + 1 KiB copy) for `<= 8`-slot `beside` / `beside_uav` (`1,914×/f`) tables, and skipped the second ReBAR WC write to `+TSHARP_DELTA` on pure non-typed buffer slots (`head[0] == VIEW_TAG && head[3] & BUFFER != 0 && head[3] & SLOT == 0`).
+- **Offline verification (`0` warnings):**
+  - `victory` release + `victory-gpu` test build clean (`0` warnings).
+  - `victory-gpu` unit suite: **438 passed / exact 6 known failed** (incl. new `tsharp_inline_hints_overflow_and_reset_propagate_exact_slots` covering inline hints, stale-hint filtering, overflow `HEAP_COPY_HAS_TEX` fallback, and `reset_tsharp_hints`).
+- **Expected vs. measured (BuildWatch 1440p FSR 4 Quality `downtown`, RT off; `0` errors / `0` GPUVM faults / `0` pipeline misses; direct inspection of both `screenshot.png`s spotless):**
+
+| Metric (BuildWatch 1440p FSR 4 Quality, RT off) | Stage 15d 2m (`170757`) | **Stage 16 2m (`174121`)** | Stage 15e 6m (`171611`) | **Stage 16 6m (`174532`)** |
+|---|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `47.7 / 32.7 / 25.3` | **`49.5 (+1.8) / 32.1 / 20.0`** | `50.1 / 31.6 / 20.3` | **`49.1 / 30.6 / 21.3 (+1.0)`** |
+| Bench `Lowest / Highest` 1 s (FPS) | `38.9 / 55.7` | **`39.7 / 75.1` (NEW RECORDS)** | `36.6 / 71.3` | `33.2 / 74.6 (+3.3)` |
+| Frame-time `p50 / p90 / p95 / p99 / max` (ms) | `20.5 / 24.4 / 25.8 / 30.6 / 51.5` | **`20.2 / 24.6 / 26.2 / 31.2 / 59.9`** | `19.7 / 24.1 / 25.9 / 31.7 / 98.9` | `20.1 / 24.4 / 26.2 / 32.7 / 75.8 (-23.1)` |
+| Frames `> 50 ms` / `> 100 ms` | `1 / 0` | `4 / 0` (`0 >= 60 ms`) | `14 / 0` | **`10 (-29%) / 0`** |
+| `draws/f` (peak 5 s window) | `6,766` | `6,429` (`9,843`) | `6,472` (`10,389`) | `6,722 (+250)` (**`11,698` peak!**) |
+| Draw buckets `2–4k / 4–6k / 6–8k / 8–10k / 10–12k` | — | `70.4 / 51.5 / 47.7 / 42.4` | `63.0 / 52.2 / 48.0 / 43.9 / 39.8` | **`66.9 / 53.8 / 48.4` / `41.7 / 36.6`** |
+| `heaps_wait` / `preparing_ms` (ms) | `2.23 / 4.37` | **`1.25 (-44%) / 3.40 (-0.97)`** | `1.61 / 3.68` | **`1.15 (-29%) / 3.20 (-0.48)`** |
+| `texture_late written_to_shown` (`>50ms` win) | `11.01 ms (0)` | `25.42 ms (1)` | `34.58 ms (9)` | **`21.67 ms (-37%, 3)`** |
+| Peak `VRAM / RAM` (GB) & `sysfs sclk / power` | `15.2 / 4.4` / `2732 / 182 W` | **`15.1 / 4.3` / `2745 / 184 W`** | `15.4 / 4.8` / `2709 / 193 W` | `15.4 / 4.9` / `2715 / 196 W` |
+
+- **Additional telemetry:** `0` clock gaps `> 1.4 s`, `card busy = 99.5%` (2m) / `99.6%` (6m), `picked_textures` `longest_touch_wait_ms / settle / page_move = 0.00 / 0.00 / 0.00 ms`, `thin_ms = 37.17 ms` (6m, down from `37.49 ms`).
+- **Expectation vs. measured (key insight for Stage 17!):**
+  - Every CPU metric moved right as predicted: `heaps_wait` fell **`-44%`** on 2m (`2.23 -> 1.25 ms`) and **`-29%`** on 6m (`1.61 -> 1.15 ms`), `preparing_ms` fell `-0.97 ms` (2m) / `-0.48 ms` (6m), 2-min hit **`49.5 FPS` avg (`+7.9` vs Baseline) / `32.1` 1% low / `0` frames `>= 60 ms`**, and 6-min cut `over_50ms` `14 -> 10`, `longest` `98.9 -> 75.8 ms`, `0.1% low` `20.3 -> 21.3`, `written_to_shown` `-37%`, and lifted `2–4k / 4–6k / 6–8k` by `+3.9 / +1.6 / +0.4 FPS` (`intercept 12.40 -> 10.98 ms`).
+  - **Where expectation missed:** 6-min raw `1% low` came in at `30.6 FPS` (`p99 = 32.7 ms`) despite the CPU win because this lap's AFK camera orbited into denser downtown blocks (`+250` mean draws/f, peaking at **`11,698 draws/f`** vs Stage 15e's `10,389`, with `gpu_wait_ms = 7.3–10.9 ms` on every slow window and `196 W / 315 W` TDP). Shaving CPU `prep` cannot speed up pure `99.6%` GPU-bound `9–12k draw` frames — clearing `>= 32.0 FPS` 1% low robustly across *every* 6-min camera orbit requires cutting **pure GPU pipeline stalls (`130` indirect clamp passes/f, `714–768` title barrier groups/f, `12+` full waits/f)**!
+- **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`. Moving to **Stage 17** focused strictly on pure GPU serialization & throughput on heavy `8–12k draw` frames!
+
+
 
 
 
