@@ -2836,6 +2836,67 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     }
 }
 
+/// Opens guarded blocks in `[at, end)` under the shared guards lock using
+/// ordered per-block [`Claims`] (renderer port #6 protocol), falling back to
+/// the exclusive lock only for bulk ranges exceeding 64 protected blocks.
+fn open_writing(at: usize, end: usize) -> usize {
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if first >= last {
+        return 0;
+    }
+    let g = guards_timed_shared(Site::Writing);
+    let mut views: Vec<usize> = g.protected.range(first..last).collect();
+    if views.is_empty() {
+        return 0;
+    }
+    if views.len() > 64 {
+        drop(g);
+        let g = guards_timed(Site::Writing);
+        return open(&g, at, end);
+    }
+    loop {
+        let _claims = Claims::wait_for(&views);
+        let blocks: Vec<usize> = g.protected.range(first..last).collect();
+        if blocks.is_empty() {
+            return 0;
+        }
+        let aliased: Vec<usize> = g.aliased.range(first..last).collect();
+        let mut alias_views: Vec<(usize, Vec<usize>)> = Vec::with_capacity(aliased.len());
+        let mut need = blocks.clone();
+        for block in aliased {
+            let others: Vec<usize> = crate::inplace::pages_of(block * BLOCK)
+                .into_iter()
+                .map(|p| p / BLOCK)
+                .collect();
+            need.extend_from_slice(&others);
+            alias_views.push((block, others));
+        }
+        need.sort_unstable();
+        need.dedup();
+        if need.iter().any(|b| views.binary_search(b).is_err()) {
+            views = need;
+            continue;
+        }
+        for (block, others) in alias_views {
+            g.aliased.remove(block);
+            #[cfg(feature = "diagnostics")]
+            let mut opened = 0u64;
+            for other in others {
+                #[cfg(feature = "diagnostics")]
+                if g.clean.contains(other) {
+                    opened += 1;
+                }
+                g.clean.remove(other);
+                PUBLISHED.clear(other);
+            }
+            #[cfg(feature = "diagnostics")]
+            ALIASES[1].fetch_add(opened, std::sync::atomic::Ordering::Relaxed);
+        }
+        unguard(&g, &blocks);
+        return blocks.len();
+    }
+}
+
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
@@ -2844,8 +2905,7 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
-        let g = guards_timed(Site::Writing);
-        let opened = open(&g, at, at.saturating_add(len));
+        let opened = open_writing(at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);

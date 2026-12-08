@@ -249,18 +249,18 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         let _ = std::panic::catch_unwind(crate::records::round_dirty);
                     }
                     // `_over` has already woken the submitting lane; run the
-                    // periodic 8,192-slot audit + canonical slot reclaim off the
-                    // critical path (at most once per frame when idle, or every
-                    // 4 frames if submissions arrive back-to-back).
+                    // periodic audit + canonical slot reclaim off the critical
+                    // path at most once every 4 frames (or every frame if the
+                    // canonical table is nearing capacity) so `victory-heap-sync`
+                    // stays immediately ready for incoming submissions.
                     if asked {
                         let cur_frame = crate::frame::current();
                         let idle = {
                             let r = rounds();
                             r.0 == r.1
                         };
-                        if (cur_frame != last_audit_frame && idle)
-                            || cur_frame.saturating_sub(last_audit_frame) >= 4
-                        {
+                        let delta = cur_frame.saturating_sub(last_audit_frame);
+                        if (delta >= 4 && idle) || delta >= 8 {
                             last_audit_frame = cur_frame;
                             let _audit =
                                 crate::timeline::span("the heaps' records, audit & reclaim");

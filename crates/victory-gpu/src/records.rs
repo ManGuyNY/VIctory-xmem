@@ -1035,6 +1035,7 @@ fn process_runs(
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let mirror = vsharp.is_some().then(MirrorSnapshot::capture);
     let (split, jobs) = partition_runs(runs, count, max_run, target_job);
     const CHUNK: usize = 64;
     crate::jobs::each_view(true, jobs.len(), &|n| {
@@ -1077,13 +1078,14 @@ fn process_runs(
                         } else {
                             0
                         };
-                        encode_card_slot(
+                        encode_card_slot_with(
                             &mut buf[k],
                             resolved,
                             records_base,
                             slot_limit,
                             carry_ranges,
                             vsharp,
+                            mirror.as_ref(),
                         );
                     }
                     // 3. Flush encoded chunk to ReBAR VRAM in one uninterrupted sequential AVX WC burst.
@@ -1142,7 +1144,11 @@ pub(crate) fn round_dirty() {
             runs.clear();
             runs.push((0, count));
         }
-        all += process_runs(c, start, count, cells, copy, &runs, 256, 512);
+        let total: u32 = runs
+            .iter()
+            .fold(0u32, |acc, &(_, n)| acc.saturating_add(n));
+        let target = (total / 6).clamp(512, 4096);
+        all += process_runs(c, start, count, cells, copy, &runs, target, target);
     });
     if all != 0 {
         STATS[TOLD].fetch_add(all, Relaxed);
@@ -1246,6 +1252,42 @@ fn partition_runs(
     (split, jobs)
 }
 
+/// Stack snapshot of immutable `MIRROR_CHUNK_VA`/`BYTES` entries captured once
+/// per descriptor batch so inner loops avoid per-slot atomic `Acquire` loads.
+struct MirrorSnapshot {
+    va: [u64; victory_shader::emit::RECORDS_CHUNKS as usize],
+    bytes: [u64; victory_shader::emit::RECORDS_CHUNKS as usize],
+}
+
+impl MirrorSnapshot {
+    fn capture() -> Self {
+        let mut va = [0u64; victory_shader::emit::RECORDS_CHUNKS as usize];
+        let mut bytes = [0u64; victory_shader::emit::RECORDS_CHUNKS as usize];
+        for i in 0..va.len() {
+            let v = MIRROR_CHUNK_VA[i].load(Acquire);
+            if v != 0 {
+                va[i] = v;
+                bytes[i] = MIRROR_CHUNK_BYTES[i].load(Relaxed);
+            }
+        }
+        Self { va, bytes }
+    }
+
+    #[inline]
+    fn get(&self, chunk: usize) -> (u64, u64) {
+        let v = self.va[chunk];
+        if v != 0 {
+            return (v, self.bytes[chunk]);
+        }
+        let v = MIRROR_CHUNK_VA[chunk].load(Acquire);
+        if v != 0 {
+            (v, MIRROR_CHUNK_BYTES[chunk].load(Relaxed))
+        } else {
+            (0, 0)
+        }
+    }
+}
+
 /// Encodes a 32-byte title record slot in-place for GPU consumption when
 /// `copy_wanted()` is active:
 /// - `words[0..3]` stay untouched (`VIEW_TAG`, `first`, `second`) so
@@ -1271,6 +1313,27 @@ pub(crate) fn encode_card_slot(
     carry_ranges: bool,
     vsharp: Option<(u32, u32)>,
 ) {
+    encode_card_slot_with(
+        words,
+        resolved,
+        records_base,
+        slot_limit,
+        carry_ranges,
+        vsharp,
+        None,
+    );
+}
+
+#[inline]
+fn encode_card_slot_with(
+    words: &mut [u32; 8],
+    resolved: u32,
+    records_base: u32,
+    slot_limit: u32,
+    carry_ranges: bool,
+    vsharp: Option<(u32, u32)>,
+    mirror: Option<&MirrorSnapshot>,
+) {
     use victory_shader::emit::{RECORD_RANGE_MARK, RECORDS_CHUNKS};
     let head_ok = words[0] == VIEW_TAG;
     let is_viewed = head_ok && (words[3] & BUFFER == 0 || words[3] & SLOT != 0);
@@ -1291,11 +1354,15 @@ pub(crate) fn encode_card_slot(
                 let base = words[4];
                 let len = words[5];
                 let chunk = (words[6] & (RECORDS_CHUNKS - 1)) as usize;
-                let chunk_va = MIRROR_CHUNK_VA[chunk].load(Acquire);
-                let chunk_bytes = if chunk_va != 0 {
-                    MIRROR_CHUNK_BYTES[chunk].load(Relaxed)
+                let (chunk_va, chunk_bytes) = if let Some(m) = mirror {
+                    m.get(chunk)
                 } else {
-                    0
+                    let v = MIRROR_CHUNK_VA[chunk].load(Acquire);
+                    if v != 0 {
+                        (v, MIRROR_CHUNK_BYTES[chunk].load(Relaxed))
+                    } else {
+                        (0, 0)
+                    }
                 };
                 if len != 0 && chunk_va != 0 && u64::from(base) < chunk_bytes {
                     let va = chunk_va + u64::from(base);
@@ -1359,6 +1426,7 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let mirror = (prevalidate && vsharp.is_some()).then(MirrorSnapshot::capture);
     let total = bytes / 32;
     let mut buf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
     let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
@@ -1379,13 +1447,14 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
                 0
             };
             if prevalidate {
-                encode_card_slot(
+                encode_card_slot_with(
                     slot_words,
                     resolved,
                     records_base,
                     slot_limit,
                     carry_ranges,
                     vsharp,
+                    mirror.as_ref(),
                 );
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
@@ -1416,6 +1485,7 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
     let slot_limit = victory_shader::emit::view_heap_limit();
     let carry_ranges = victory_shader::emit::records_carry_ranges();
     let vsharp = vsharp_encode_ctx();
+    let mirror = (prevalidate && vsharp.is_some()).then(MirrorSnapshot::capture);
     let mut buf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
     let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
     let mut i = 0usize;
@@ -1446,13 +1516,14 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
                 0
             };
             if prevalidate {
-                encode_card_slot(
+                encode_card_slot_with(
                     slot_words,
                     resolved,
                     records_base,
                     slot_limit,
                     carry_ranges,
                     vsharp,
+                    mirror.as_ref(),
                 );
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
