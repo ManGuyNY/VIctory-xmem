@@ -1522,6 +1522,35 @@ impl Module {
                         } else if name == "dx.op.tertiary.f32" {
                             let (a, b, c) = (f(arg(1)?), f(arg(2)?), f(arg(3)?));
                             u64::from((a * b + c).to_bits())
+                        } else if name == "dx.op.binary.f32" {
+                            let op = arg(0)? as u32;
+                            let (a, b) = (f(arg(1)?), f(arg(2)?));
+                            let r = match op {
+                                35 => {
+                                    if a.is_nan() {
+                                        b
+                                    } else if b.is_nan() {
+                                        a
+                                    } else if a == 0.0 && b == 0.0 {
+                                        f32::from_bits(a.to_bits() & b.to_bits())
+                                    } else {
+                                        a.max(b)
+                                    }
+                                }
+                                36 => {
+                                    if a.is_nan() {
+                                        b
+                                    } else if b.is_nan() {
+                                        a
+                                    } else if a == 0.0 && b == 0.0 {
+                                        f32::from_bits(a.to_bits() | b.to_bits())
+                                    } else {
+                                        a.min(b)
+                                    }
+                                }
+                                _ => return Err(format!("{name} op {op}")),
+                            };
+                            u64::from(r.to_bits())
                         } else if name.starts_with("dx.op.loadInput.")
                             || name.starts_with("dx.op.attributeAtVertex.")
                         {

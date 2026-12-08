@@ -67,4 +67,10 @@
 //! `ResourceDescriptorHeap[locator >> 5]` directly with zero `record_carried`
 //! SMEM indirection, zero `base + off` addition, and zero software bounds
 //! checks (GFX11 hardware `V#` enforces exact per-dword OOB=0).
-pub const FORK_TRANSLATOR_REVISION: u32 = 10;
+//! 11: Stage 8 ALU & descriptor codegen wave: exact double-float FMA
+//! `format_load` (`tbuffer_load_format_*` Unorm/Snorm, 86->12 insts),
+//! constant-mask `v_cmp_class_f16/f32` range checks (30->2 insts),
+//! bounded-skip + compact RDNA `nan_guard` (`OEQ` + `v_maxmin_f32`),
+//! 2-bounded RDNA `med3`, and zero-SALU `fixed_locator` `V#` handles backed
+//! by a 4,096-slot `VSHARP_NULL` guard zone.
+pub const FORK_TRANSLATOR_REVISION: u32 = 11;

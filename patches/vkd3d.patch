@@ -465,7 +465,7 @@ index 2fa163c..d0ddf48 100644
      if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
      {
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e26..e7a66f6 100644
+index 08b9e26..ca9fa44 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
 @@ -116,6 +116,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
@@ -582,7 +582,26 @@ index 08b9e26..e7a66f6 100644
  
      if (d3d12_device_use_descriptor_heap(device))
      {
-@@ -10413,6 +10437,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+@@ -10350,14 +10374,10 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.uav_counter_embedded_offset);
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.min_ssbo_alignment);
+ 
+-        /* We only get to know this very late after we've checked quirk override files and workaround setup. */
+-        if (!d3d12_descriptor_heap_require_padding_descriptors(device) &&
+-                !device->bindless_state.heap.uav_counter_embedded_offset)
+-        {
+-            INFO("Disabling heap redzone.\n");
+-            device->bindless_state.heap.redzone_size = 0;
+-        }
+-
++        /* Keep the 64-byte descriptor-heap redzone populated even when
++         * `no_default_heap_robustness` disables per-handle clamping so
++         * victory-gpu's `records_vsharp` path can still read `HostHeap`'s
++         * self-referencing SSBO `V#` at `cpu - 64` for `RECORDS_SELF`. */
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.redzone_size);
+     }
+     else
+@@ -10413,6 +10433,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
          key = hash_fnv1_iterate_string(key, env);
      }
  
@@ -592,7 +611,7 @@ index 08b9e26..e7a66f6 100644
      device->shader_interface_key = key;
  }
  
-@@ -10729,6 +10756,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+@@ -10729,6 +10752,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
      d3d12_device_caps_init(device);
  
      vkd3d_init_shader_extensions(device);

@@ -288,18 +288,20 @@ pub const RECORDS_RESERVED: u32 = 2 * RECORDS_CHUNKS + 3;
 
 /// Direct hardware `V#` slot layout appended above `2 * RECORD_TWINS` (`4M`)
 /// inside `HostHeap` when [`records_vsharp`] is enabled (total 6,553,600 slots
-/// = 200 MiB). `heap_copy` sits at the top right below `VSHARP_NULL` so
-/// positive out-of-bounds indices on `USER_RECORDS` hit the zeroed guard tail
-/// and clamp to `VSHARP_NULL` without ever bleeding into `uav_aside` or `aside`.
+/// = 200 MiB). `heap_copy` sits below a `VSHARP_NULL_GUARD`-slot zeroed tail at
+/// `VSHARP_NULL..VSHARP_TOTAL_SLOTS` so fixed-table `V#` handles with constant
+/// byte offsets `< VSHARP_NULL_GUARD * 32` (`128 KiB`) never need per-handle
+/// runtime `s_min_u32` clamping.
 pub const VSHARP_BASE: u32 = 2 * RECORD_TWINS;
 pub const VSHARP_UAV_SLOTS: u32 = 1 << 19;
 pub const VSHARP_ASIDE_SLOTS: u32 = 1 << 18;
-pub const VSHARP_HEAP_SLOTS: u32 = (3 << 19) - 1;
+pub const VSHARP_NULL_GUARD: u32 = 4096;
+pub const VSHARP_HEAP_SLOTS: u32 = (3 << 19) - VSHARP_NULL_GUARD;
 pub const VSHARP_UAV_BASE: u32 = VSHARP_BASE;
 pub const VSHARP_ASIDE_BASE: u32 = VSHARP_UAV_BASE + VSHARP_UAV_SLOTS;
 pub const VSHARP_HEAP_BASE: u32 = VSHARP_ASIDE_BASE + VSHARP_ASIDE_SLOTS;
 pub const VSHARP_NULL: u32 = VSHARP_HEAP_BASE + VSHARP_HEAP_SLOTS;
-pub const VSHARP_TOTAL_SLOTS: u32 = VSHARP_NULL + 1;
+pub const VSHARP_TOTAL_SLOTS: u32 = VSHARP_NULL + VSHARP_NULL_GUARD;
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

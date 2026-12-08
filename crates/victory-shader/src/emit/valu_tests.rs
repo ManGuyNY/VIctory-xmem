@@ -2300,6 +2300,93 @@ fn v_cmp_class_f16_matches_rdna2() {
 }
 
 #[test]
+fn v_cmp_class_f32_and_f16_constant_masks_match_rdna2() {
+    let masks: &[u32] = &[
+        0x000, // none
+        0x3FF, // all
+        0x204, // ±inf (symmetric 1-interval equality)
+        0x003, // NaN (symmetric 1-interval upper)
+        0x207, // !finite (symmetric 1-interval upper)
+        0x1F8, // finite (symmetric 1-interval lower)
+        0x060, // ±0 (symmetric 1-interval equality)
+        0x0F0, // ±0 | ±denorm (symmetric 1-interval lower)
+        0x108, // ±normal (symmetric 1-interval middle)
+        0x30C, // ±normal | ±inf (symmetric 1-interval middle)
+        0x1FB, // !±inf (symmetric complement 1-interval)
+        0x264, // ±0 | ±inf (symmetric 2-interval)
+        0x168, // ±0 | ±normal (symmetric 2-interval)
+        0x29B, // complement of ±0 | ±normal (symmetric 2-interval complement)
+        0x200, // +inf (asymmetric 1-interval)
+        0x004, // -inf (asymmetric 1-interval)
+        0x040, // +0 (asymmetric 1-interval)
+        0x020, // -0 (asymmetric 1-interval)
+        0x03C, // negative finite/inf (asymmetric 1-interval)
+        0x3C0, // positive finite/inf (asymmetric 1-interval)
+        0x3FF ^ 0x200, // !+inf (asymmetric 1-interval complement)
+        0x200 | 0x040, // +0 | +inf (asymmetric 2-interval)
+        0x001, // sNaN only (fallback path)
+        0x002, // qNaN only (fallback path)
+    ];
+
+    let f32_classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0), // +sNaN
+        (0xFFBF_FFFF, 0), // -sNaN
+        (0x7FC0_0000, 1), // +qNaN
+        (0xFFFF_FFFF, 1), // -qNaN
+        (0xFF80_0000, 2), // -inf
+        (0xBF80_0000, 3), // -1.0
+        (0x8000_0001, 4), // -denorm
+        (0x8000_0000, 5), // -0.0
+        (0x0000_0000, 6), // +0.0
+        (0x0000_0001, 7), // +denorm
+        (0x3F80_0000, 8), // +1.0
+        (0x7F80_0000, 9), // +inf
+    ];
+    let f32_inputs: Vec<[u32; 4]> = f32_classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+
+    let f16_classes: &[(u32, u32)] = &[
+        (0x7C01, 0),
+        (0xFDFF, 0),
+        (0x7E00, 1),
+        (0xFE01, 1),
+        (0xFC00, 2),
+        (0xBC00, 3),
+        (0x8001, 4),
+        (0x8000, 5),
+        (0x0000, 6),
+        (0x0001, 7),
+        (0x3C00, 8),
+        (0x7C00, 9),
+    ];
+    let f16_inputs: Vec<[u32; 4]> = f16_classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+
+    for &mask in masks {
+        let [w0, w1] = vop3(0x088, 6, vgpr(1), 0xFF, 0);
+        let [c0, c1] = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+        let shader32 = build_valu_cs(&[w0, w1, mask, c0, c1]);
+        run_cases(&shader32, &f32_inputs, |backend, i, inp, got| {
+            let want = u32::from((mask >> f32_classes[i].1) & 1 != 0);
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f32({:#010x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+
+        let [h0, h1] = vop3(0x08f, 6, vgpr(1), 0xFF, 0);
+        let shader16 = build_valu_cs(&[h0, h1, mask, c0, c1]);
+        run_cases(&shader16, &f16_inputs, |backend, i, inp, got| {
+            let want = u32::from((mask >> f16_classes[i].1) & 1 != 0);
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f16({:#06x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+    }
+}
+
+#[test]
 fn v_cmp_class_f64_matches_rdna2() {
     // v_cmp_class_f64_e64 s6, v[1:2], v3; turn its result into a stored 0 or 1.
     let cmp = vop3(0x0a8, 6, vgpr(1), vgpr(3), 0x80);

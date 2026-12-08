@@ -459,7 +459,28 @@ impl Module {
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
-            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
+            Op::Cast(Cast::UiToFp, x) => {
+                // Tighten unsigned integer upper bound when masked or right-shifted
+                // by a constant (e.g. `v_cvt_f32_ubyte0` -> `(x & 255) -> <= 2^8`).
+                let bits = match *x {
+                    V::Inst(j) => match self.insts[j as usize].op {
+                        Op::Bin(Bin::And, a, b) => self
+                            .int_k(a)
+                            .or_else(|| self.int_k(b))
+                            .map(|(_, m)| (64 - m.leading_zeros()) as f32)
+                            .unwrap_or(32.0),
+                        Op::Bin(Bin::LShr, _, sh) => self
+                            .int_k(sh)
+                            .filter(|(_, s)| *s < 32)
+                            .map(|(_, s)| (32 - s) as f32)
+                            .unwrap_or(32.0),
+                        _ => 32.0,
+                    },
+                    _ => 32.0,
+                };
+                Some(bits)
+            }
+            Op::Cast(Cast::SiToFp, _) => Some(32.0),
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
                     Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),

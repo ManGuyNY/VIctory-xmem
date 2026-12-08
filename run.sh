@@ -146,6 +146,15 @@ if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
   esac
 fi
+# Skip redundant vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on
+# every resource/sampler heap handle: victory-shader already bounds-checks all
+# heap indices in DXIL (and backs fixed V# tables with a 4,096-slot null guard).
+if [ "${VICTORY_HEAP_ROBUSTNESS:-0}" != 1 ]; then
+  case ",${VKD3D_CONFIG:-}," in
+    *,no_default_heap_robustness,*) ;;
+    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;
+  esac
+fi
 # Disable DCC compression on STORAGE images (GFX10-GFX11.5 / RDNA 2-3 only):
 # on tcc_rb_non_coherent GPUs (e.g. RX 7900 XT), DCC on STORAGE images makes
 # them pipe-misaligned (`!image_is_coherent`), forcing ~135 full L2 invalidates
