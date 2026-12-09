@@ -436,11 +436,12 @@ VICTORY_VEHICLE_AUTO_CENTER=auto
 # label: LMB unarmed melee
 VICTORY_LMB_MELEE=
 
-# On-screen button prompts: xbox (stock), keyboard (PC keycaps), playstation
-# (PS symbols), or auto (picks PlayStation/Xbox/keyboard at launch).
-# choices: xbox|keyboard|playstation|auto
+# On-screen button prompts: auto (default: PlayStation for DualSense/DualShock,
+# Xbox for Xbox/generic gamepads, keyboard keycaps otherwise), xbox (stock),
+# keyboard (PC keycaps), or playstation (PS symbols).
+# choices: auto|xbox|keyboard|playstation
 # label: Button prompts
-VICTORY_PROMPTS=xbox
+VICTORY_PROMPTS=auto
 
 # Legacy static PC controller layout (only used when VICTORY_NATIVE_INPUT=0;
 # setting this alone keeps Native PC keyboard & mouse active).

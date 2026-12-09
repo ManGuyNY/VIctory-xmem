@@ -135,39 +135,74 @@ impl Style {
     }
 }
 
+fn resolve_configured_style(
+    value: &str,
+    layout: KeyLayout,
+    sony_env: bool,
+    hid_pad: super::hid::DetectedHidPad,
+    xinput_pad: bool,
+    mouse_enabled: bool,
+) -> Result<Option<Style>, ()> {
+    use super::hid::DetectedHidPad;
+    let trimmed = value.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "" | "auto" => {
+            if sony_env || hid_pad == DetectedHidPad::Sony {
+                Ok(Some(Style::PlayStation))
+            } else if xinput_pad || hid_pad == DetectedHidPad::Other {
+                Ok(None)
+            } else if mouse_enabled {
+                Ok(Some(Style::KeyCaps(layout)))
+            } else {
+                Ok(None)
+            }
+        }
+        "xbox" => Ok(None),
+        _ => Style::parse_for(&trimmed, layout).map(Some).ok_or(()),
+    }
+}
+
 #[cfg(windows)]
 fn configured_style() -> Option<Style> {
     static STYLE: std::sync::OnceLock<Option<Style>> = std::sync::OnceLock::new();
     *STYLE.get_or_init(|| {
         let value = std::env::var("VICTORY_PROMPTS").unwrap_or_default();
-        let trimmed = value.trim().to_ascii_lowercase();
         let layout = KeyLayout::active();
-        match trimmed.as_str() {
-            "" | "xbox" => None,
-            "auto" => {
-                let sony = std::env::var("VICTORY_DUALSENSE")
-                    .is_ok_and(|v| super::parse_env_flag(&v))
-                    || std::env::var("VICTORY_DUALSHOCK").is_ok_and(|v| super::parse_env_flag(&v));
-                if sony {
-                    Some(Style::PlayStation)
-                } else if super::any_xinput_pad() {
-                    None
-                } else if super::mouse::enabled() {
-                    Some(Style::KeyCaps(layout))
-                } else {
-                    None
-                }
-            }
-            _ => match Style::parse_for(&trimmed, layout) {
-                Some(style) => Some(style),
-                None => {
-                    tracing::warn!(
-                        %value,
-                        "VICTORY_PROMPTS expects xbox, keyboard, playstation, or auto"
+        let sony_env = std::env::var("VICTORY_DUALSENSE")
+            .is_ok_and(|v| super::parse_env_flag(&v))
+            || std::env::var("VICTORY_DUALSHOCK").is_ok_and(|v| super::parse_env_flag(&v));
+        let trimmed = value.trim().to_ascii_lowercase();
+        let is_auto = matches!(trimmed.as_str(), "" | "auto");
+        let (hid_pad, xinput_pad, mouse_enabled) = if is_auto {
+            let hid = super::hid::detect_connected_pad();
+            let xinput =
+                hid != super::hid::DetectedHidPad::Sony && !sony_env && super::any_xinput_pad();
+            (hid, xinput, super::mouse::enabled())
+        } else {
+            (super::hid::DetectedHidPad::None, false, false)
+        };
+        match resolve_configured_style(&value, layout, sony_env, hid_pad, xinput_pad, mouse_enabled)
+        {
+            Ok(style) => {
+                if is_auto {
+                    tracing::info!(
+                        ?style,
+                        ?hid_pad,
+                        xinput_pad,
+                        sony_env,
+                        mouse_enabled,
+                        "prompts: auto selected button prompt style"
                     );
-                    None
                 }
-            },
+                style
+            }
+            Err(()) => {
+                tracing::warn!(
+                    %value,
+                    "VICTORY_PROMPTS expects auto, xbox, keyboard, or playstation"
+                );
+                None
+            }
         }
     })
 }
@@ -175,10 +210,8 @@ fn configured_style() -> Option<Style> {
 /// Redraw the prompt movie within its decompressed DirectStorage payload.
 #[cfg(windows)]
 pub(crate) fn rewrite(payload: &mut [u8]) {
-    let Some(style) = configured_style() else {
-        return;
-    };
-    // The Series movie is about 28 KiB. Avoid parsing unrelated streams.
+    // The Series movie is about 28 KiB. Avoid parsing unrelated streams or
+    // latching auto-detected controllers before the prompt movie loads.
     if payload.len() > 512 * 1024
         || !payload.starts_with(b"GFX*")
         || !payload
@@ -187,6 +220,9 @@ pub(crate) fn rewrite(payload: &mut [u8]) {
     {
         return;
     }
+    let Some(style) = configured_style() else {
+        return;
+    };
     let fonts = std::cell::OnceCell::new();
     let glyph = |character| fonts.get_or_init(font::Fonts::open).glyph(character);
     match style.redraw(payload, &glyph) {
@@ -837,6 +873,133 @@ mod tests {
         assert_eq!(Style::parse("xbox"), None);
         assert_eq!(Style::parse(""), None);
         assert!(Style::PlayStation.redraw(b"GFX", &square).is_err());
+    }
+
+    #[test]
+    fn auto_is_default_and_detects_sony_xbox_and_keyboard() {
+        use super::super::hid::DetectedHidPad;
+        use super::{KeyLayout, Style, resolve_configured_style};
+
+        for raw in ["", "auto", " AUTO "] {
+            // Keyboard & mouse with no controller -> PC keycaps.
+            assert_eq!(
+                resolve_configured_style(
+                    raw,
+                    KeyLayout::Native,
+                    false,
+                    DetectedHidPad::None,
+                    false,
+                    true,
+                ),
+                Ok(Some(Style::KeyCaps(KeyLayout::Native)))
+            );
+            // XInput controller (Xbox / generic) -> stock Xbox icons.
+            assert_eq!(
+                resolve_configured_style(
+                    raw,
+                    KeyLayout::Native,
+                    false,
+                    DetectedHidPad::None,
+                    true,
+                    true,
+                ),
+                Ok(None)
+            );
+            // Non-Sony HID controller -> stock Xbox icons.
+            assert_eq!(
+                resolve_configured_style(
+                    raw,
+                    KeyLayout::Native,
+                    false,
+                    DetectedHidPad::Other,
+                    false,
+                    true,
+                ),
+                Ok(None)
+            );
+            // DualSense / DualShock 4 detected via HID -> PlayStation even if XInput also sees it.
+            assert_eq!(
+                resolve_configured_style(
+                    raw,
+                    KeyLayout::Native,
+                    false,
+                    DetectedHidPad::Sony,
+                    true,
+                    true,
+                ),
+                Ok(Some(Style::PlayStation))
+            );
+            // Explicit Sony env flag -> PlayStation.
+            assert_eq!(
+                resolve_configured_style(
+                    raw,
+                    KeyLayout::Native,
+                    true,
+                    DetectedHidPad::None,
+                    true,
+                    true,
+                ),
+                Ok(Some(Style::PlayStation))
+            );
+            // Headless / mouse disabled with no pad -> stock Xbox icons.
+            assert_eq!(
+                resolve_configured_style(
+                    raw,
+                    KeyLayout::Fallback,
+                    false,
+                    DetectedHidPad::None,
+                    false,
+                    false,
+                ),
+                Ok(None)
+            );
+        }
+
+        // Explicit overrides always win over autodetected hardware.
+        assert_eq!(
+            resolve_configured_style(
+                "xbox",
+                KeyLayout::Native,
+                true,
+                DetectedHidPad::Sony,
+                false,
+                true,
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_configured_style(
+                "keyboard",
+                KeyLayout::Native,
+                true,
+                DetectedHidPad::Sony,
+                true,
+                true,
+            ),
+            Ok(Some(Style::KeyCaps(KeyLayout::Native)))
+        );
+        assert_eq!(
+            resolve_configured_style(
+                "playstation",
+                KeyLayout::Native,
+                false,
+                DetectedHidPad::None,
+                true,
+                true,
+            ),
+            Ok(Some(Style::PlayStation))
+        );
+        assert_eq!(
+            resolve_configured_style(
+                "bogus",
+                KeyLayout::Native,
+                false,
+                DetectedHidPad::None,
+                false,
+                true,
+            ),
+            Err(())
+        );
     }
 
     #[test]
