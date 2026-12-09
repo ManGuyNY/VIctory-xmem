@@ -5809,6 +5809,18 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - `play-20261209-120103.log` (`4a56e19`): confirmed PC keycaps (`27,932` B), mouse camera, and wheel slot highlighting worked, and exposed the `Tab` release equip bug + `Q` → D-pad Left bug fixed in `6492886`.
   - `play-20261209-130201.log` & `play-20261209-132026.log` (`1f20869` / `6492886`): user confirmed all weapon wheel slots highlight and equip on `Tab` release (initial spawn north pistol non-equip was confirmed to be an in-game no-firing zone), `Q` switches panels (`RB`), `LMB`/`RMB`/scroll cycle sub-slots, PC keycaps and mouse camera work cleanly; approved merge into `main` and `test`.
 
+## 2026-12-09 — `VICTORY_SHADER_SOURCE_HASH` Build-Script & Xmemlauncher Readiness Fix (`fix/shader-source-hash-readiness`)
+
+- **Root causes found:**
+  1. **Stale worktree path in `crates/victory-shader/build.rs`:** `build.rs` used compile-time `env!("CARGO_MANIFEST_DIR")` instead of runtime `std::env::var_os("CARGO_MANIFEST_DIR")` and silently returned an empty list if `read_dir` failed. A cached `build-script-build` compiled inside a deleted temporary baseline worktree (`VIctory-xmem-base`) silently hashed zero files and emitted the empty FNV-1a seed `cbf29ce48422232584222325cbf29ce4` into both `main` and `test` builds.
+  2. **`xmemlauncher` blind spot in `readiness.py` & `version_control.py`:** `CacheRevisions` only parsed manual constants (`TRANSLATOR_VERSION`, `FORK_TRANSLATOR_REVISION`, `RECORDS_REVISION`, `SHADOW_REVISION`, `DESCRIPTOR_ABI`, `RADV_BUILD_ID`), missing translator edits that change `VICTORY_SHADER_SOURCE_HASH` without bumping a manual constant (such as `#910` in `emit/bitcode/opt.rs` on `test`), and skipped staleness checks when `.xmemlauncher-stamps.json` had not been populated by the launcher.
+- **What changed:**
+  - `crates/victory-shader/build.rs`: read `CARGO_MANIFEST_DIR` at runtime (`std::env::var_os`) and `assert!(!list.is_empty())` so it can never silently emit the empty FNV-1a seed. Does not alter `VICTORY_SHADER_SOURCE_HASH` for clean checkouts on `main` (`dc3dbebab42c788734c5abd535b67a2e`, outside `src/`).
+  - `launcher/victory_launcher/core/readiness.py`: added byte-for-byte Python port `compute_shader_source_hash()` (with racy-mtime-safe memoization), bounded `inspect_shader_cache_source_hash()` reading newest `VSH2` cache headers on disk (`< 5 ms`), included `shader_source_hash` in `CacheRevisions.shader_key` / `pipeline_key` with legacy-stamp compatibility, and flagged both `shaders_stale` and `warm_stale` on disk `VSH2` mismatch even without `.xmemlauncher-stamps.json`.
+  - `launcher/victory_launcher/core/version_control.py`: `detect_changed_setup_steps()` now predicts `["build", "shaders", "warm"]` for any `crates/victory-shader/src/**/*.rs` change outside `emit/by_hash*`.
+- **Verification:** `launcher/tests` **74/74 passed**, `compute_shader_source_hash()` matches `victory-shader/build.rs` byte-for-byte (`dc3dbebab42c788734c5abd535b67a2e` on `main`), and immediately caught the stale `cbf29ce48422232584222325cbf29ce4` `VSH2` cache on disk.
+
+
 
 
 
