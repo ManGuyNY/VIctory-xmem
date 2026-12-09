@@ -3602,6 +3602,177 @@ void main() {
         assert_eq!(host.log_messages(), None);
     }
 
+    /// On GFX12 (`cp_sdma_ge_use_system_memory_scope`), CP bypasses GL2. A
+    /// compute UAV write to a device-local buffer followed by a buffer-scoped
+    /// shader barrier (`l2_buf_wb_pending`) in CB #1 must still be visible to
+    /// `ExecuteIndirect` in CB #2 of the same `ExecuteCommandLists` submission
+    /// (and after an intra-CB `pure_shader_read` -> `INDIRECT_ARGUMENT` barrier).
+    #[test]
+    fn shader_buffer_write_in_one_list_is_read_by_indirect_in_the_next() {
+        const WRITE: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer record : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    record.Store3(0, uint3(3, 1, 1));
+}
+"#;
+        const COUNT: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint was;
+    seen.InterlockedAdd(0, 1, was);
+}
+"#;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !crate::waits::precise() {
+            return;
+        }
+        let device = &host.device;
+        let writer = compile_cs(device, WRITE).expect("writer compiles");
+        let counter = compile_cs(device, COUNT).expect("counter compiles");
+        const ROUNDS: usize = 16;
+        let args = host.uav_buffer(256 * (ROUNDS * 2) as u64).expect("VRAM args");
+        let (zeros, zeros_ptr) = host.shared_buffer(256 * (ROUNDS * 2) as u64).expect("zeros");
+        let (seen, seen_ptr) = host.shared_buffer(256 * (ROUNDS * 2) as u64).expect("seen");
+        unsafe {
+            std::ptr::write_bytes(zeros_ptr, 0, 256 * ROUNDS * 2);
+            std::ptr::write_bytes(seen_ptr, 0, 256 * ROUNDS * 2);
+        }
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+            ..Default::default()
+        };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 12,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &arg,
+            NodeMask: 0,
+        };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        unsafe {
+            device
+                .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                .unwrap();
+        }
+        let sig = sig.unwrap();
+        let queue: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let event = unsafe { CreateEventW(None, false, false, None).unwrap() };
+        let mut fv = 0u64;
+        let mut submit_and_wait = |lists: &[Option<ID3D12CommandList>]| {
+            fv += 1;
+            unsafe {
+                queue.ExecuteCommandLists(lists);
+                queue.Signal(&fence, fv).unwrap();
+                fence.SetEventOnCompletion(fv, event).unwrap();
+                assert_eq!(
+                    WaitForSingleObject(event, 10_000),
+                    windows::Win32::Foundation::WAIT_OBJECT_0
+                );
+            }
+        };
+        let make_list = || -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList7) {
+            unsafe {
+                let a: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .unwrap();
+                let l: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+                    .unwrap();
+                (a, l.cast().unwrap())
+            }
+        };
+        // Pre-zero the VRAM indirect args buffer cleanly in memory first.
+        {
+            let (_a, l) = make_list();
+            unsafe {
+                l.CopyBufferRegion(&args, 0, &zeros, 0, 256 * (ROUNDS * 2) as u64);
+                l.Close().unwrap();
+            }
+            submit_and_wait(&[l.cast().ok()]);
+        }
+        let buf_uav_to_srv = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        };
+        let buf_srv_to_indirect = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        };
+        // Part 1: cross-CB (CB #1 writes args + buf-only barrier, CB #2 acquires + ExecuteIndirect).
+        for i in 0..ROUNDS {
+            let off = 256 * i as u64;
+            let (_a1, l1) = make_list();
+            let (_a2, l2) = make_list();
+            unsafe {
+                l1.SetComputeRootSignature(&writer.root);
+                l1.SetPipelineState(&writer.pso);
+                l1.SetComputeRootUnorderedAccessView(0, args.GetGPUVirtualAddress() + off);
+                l1.Dispatch(1, 1, 1);
+                crate::waits::record_buffer(&l1, &args, &buf_uav_to_srv);
+                l1.Close().unwrap();
+
+                crate::waits::record_buffer(&l2, &args, &buf_srv_to_indirect);
+                l2.SetComputeRootSignature(&counter.root);
+                l2.SetPipelineState(&counter.pso);
+                l2.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress() + off);
+                l2.ExecuteIndirect(&sig, 1, &args, off, None, 0);
+                l2.Close().unwrap();
+            }
+            submit_and_wait(&[l1.cast().ok(), l2.cast().ok()]);
+            let got = unsafe { seen_ptr.add(off as usize).cast::<u32>().read_volatile() };
+            assert_eq!(
+                got, 3,
+                "cross-CB round {i}: CP read stale VRAM indirect args across buf-only barrier (got {got}, expected 3)"
+            );
+        }
+        // Part 2: intra-CB pure_shader_read -> INDIRECT_ARGUMENT after buf-only UAV->SRV barrier.
+        for i in 0..ROUNDS {
+            let off = 256 * (ROUNDS + i) as u64;
+            let (_a, l) = make_list();
+            unsafe {
+                l.SetComputeRootSignature(&writer.root);
+                l.SetPipelineState(&writer.pso);
+                l.SetComputeRootUnorderedAccessView(0, args.GetGPUVirtualAddress() + off);
+                l.Dispatch(1, 1, 1);
+                crate::waits::record_buffer(&l, &args, &buf_uav_to_srv);
+                crate::waits::record_buffer(&l, &args, &buf_srv_to_indirect);
+                l.SetComputeRootSignature(&counter.root);
+                l.SetPipelineState(&counter.pso);
+                l.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress() + off);
+                l.ExecuteIndirect(&sig, 1, &args, off, None, 0);
+                l.Close().unwrap();
+            }
+            submit_and_wait(&[l.cast().ok()]);
+            let got = unsafe { seen_ptr.add(off as usize).cast::<u32>().read_volatile() };
+            assert_eq!(
+                got, 3,
+                "intra-CB pure_shader_read round {i}: CP read stale VRAM indirect args (got {got}, expected 3)"
+            );
+        }
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
+    }
+
     /// What a batch's table says of records added to it: one job per
     /// record, charged for every execution that reads it, and none for what
     /// the pass cannot read.
