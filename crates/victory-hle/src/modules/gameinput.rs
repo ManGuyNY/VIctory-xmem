@@ -1110,7 +1110,11 @@ impl State {
             } else {
                 u8::MAX
             });
-            let driving = seat == crate::vehicle::Seat::Driver;
+            let driving = matches!(
+                seat,
+                crate::vehicle::Seat::Driver | crate::vehicle::Seat::AircraftPilot
+            ) || (!crate::vehicle::active()
+                && victory_loader::keyboard_events::IN_VEHICLE.load(Ordering::Relaxed));
             let right_stick_drag = !f1_open
                 && !in_menu
                 && !in_map

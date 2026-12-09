@@ -276,8 +276,7 @@ pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
-pub(crate) static IN_VEHICLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Entity-memory seat synced from `victory_hle::vehicle::seat()` (`0` = on foot,
 /// `1` = car/bike/boat driver, `2` = aircraft pilot, `3` = passenger, `u8::MAX` = unknown).
@@ -291,8 +290,12 @@ pub fn set_seat(seat: u8) {
     SEAT.store(seat, Ordering::Relaxed);
 }
 
-fn seat_is_driver() -> bool {
-    SEAT.load(Ordering::Relaxed) == SEAT_DRIVER
+fn seat_is_operator() -> bool {
+    match SEAT.load(Ordering::Relaxed) {
+        SEAT_DRIVER | SEAT_AIRCRAFT_PILOT => true,
+        SEAT_UNKNOWN => IN_VEHICLE.load(Ordering::Relaxed),
+        _ => false,
+    }
 }
 
 fn seat_is_aircraft() -> Option<bool> {
@@ -432,10 +435,10 @@ fn in_menu_now(base: usize) -> bool {
     let (mut play, mut nav) = (false, false);
     for a in (0..count).map(|i| array + i * 0x160) {
         let id = read32(a + 0x128);
-        let flags = read32(a + 0x158);
+        let active = read32(a + 0x158) & 2 != 0;
         if id == PLAY_ACTION {
-            play = flags & 2 != 0;
-        } else if flags & (2 | 8) != 0 && MENU_ACTIONS.contains(&id) {
+            play = active;
+        } else if active && MENU_ACTIONS.contains(&id) {
             nav = true;
         }
     }
@@ -473,11 +476,6 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
 
 fn action_active(action: usize) -> bool {
     action != 0 && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & 2 != 0
-}
-
-fn menu_action_active(action: usize) -> bool {
-    action != 0
-        && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & (2 | 8) != 0
 }
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
@@ -520,9 +518,7 @@ fn watch_menus(base: usize) {
         let navs: Vec<u32> = MENU_ACTIONS
             .iter()
             .zip(menu_ptrs.iter_mut())
-            .filter_map(|(&id, cached)| {
-                menu_action_active(find_action(base, id, cached)).then_some(id)
-            })
+            .filter_map(|(&id, cached)| action_active(find_action(base, id, cached)).then_some(id))
             .collect();
         let nav = !navs.is_empty();
         // (Not while the key is still down: the actions come on a frame or two after it.)
@@ -618,7 +614,7 @@ fn apply_press(
     value: f32,
     emit: impl FnMut(u32, u32, f32),
 ) {
-    apply_press_many(held, key, &[(source, axis, value)], emit);
+    apply_press_many(held, key, &[(source, axis, value)], false, emit);
 }
 
 /// The virtual keys the mouse buttons are injected as (F13, F14, F15). Outside
@@ -631,9 +627,10 @@ fn apply_press_many(
     held: &mut Vec<HeldKey>,
     key: u32,
     sources: &[(u32, bool, f32)],
+    in_menu: bool,
     emit: impl FnMut(u32, u32, f32),
 ) {
-    apply_press_many_with_filter(held, key, sources, !seat_is_driver(), emit);
+    apply_press_many_with_filter(held, key, sources, !in_menu && !seat_is_operator(), emit);
 }
 
 fn apply_press_many_with_filter(
@@ -798,7 +795,7 @@ fn press_again(base: usize, veh: bool) {
         {
             continue;
         }
-        apply_press_many(&mut held, key, &sources, |src, kind, val| {
+        apply_press_many(&mut held, key, &sources, false, |src, kind, val| {
             send_pad_event(src, kind, val)
         });
         tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), "key still down pressed again after a menu");
@@ -918,7 +915,7 @@ fn retranslate_held(base: usize, in_menu: bool) {
             apply_release(&mut held, key, |src, kind, val| {
                 send_pad_event(src, kind, val)
             });
-            apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
+            apply_press_many(&mut held, key, &new_sources, in_menu, |src, kind, val| {
                 send_pad_event(src, kind, val)
             });
         }
@@ -1379,7 +1376,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
-                apply_press_many(&mut held, key, &sources, send);
+                apply_press_many(&mut held, key, &sources, in_menu, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, fallback, "key sent as its active action's pad source");
@@ -1660,13 +1657,6 @@ unsafe fn hook_activation(base: usize) {
     tracing::info!(target: "keyboard_events", binds = BINDS.get().map_or(0, Vec::len), "keyboard bindings go in at each action activation");
 }
 
-fn parse_truthy(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 fn parse_falsy(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
@@ -1675,14 +1665,15 @@ fn parse_falsy(v: &str) -> bool {
 }
 
 /// Resolves whether native KB/M mode (`VICTORY_NATIVE_INPUT`) is enabled.
-/// Explicit `VICTORY_NATIVE_INPUT` wins; when unset/empty, enabling
-/// `VICTORY_KBM_PC` opts into the static PC controller mapping instead of
-/// silently keeping native mode active (#878).
-pub fn native_input_enabled(native_env: Option<&str>, kbm_pc_env: Option<&str>) -> bool {
+/// On by default unless `VICTORY_NATIVE_INPUT` is explicitly falsy
+/// (`0|false|no|off`). Setting `VICTORY_KBM_PC=1` (e.g. from the launcher's
+/// "PC Keyboard & Mouse Controls" toggle) keeps native mode active instead of
+/// silently downgrading to the legacy static controller pad (#931).
+pub fn native_input_enabled(native_env: Option<&str>, _kbm_pc_env: Option<&str>) -> bool {
     if let Some(raw) = native_env.map(str::trim).filter(|s| !s.is_empty()) {
         return !parse_falsy(raw);
     }
-    !kbm_pc_env.is_some_and(parse_truthy)
+    true
 }
 
 /// Whether native KB/M mode is active for this process.
@@ -1930,6 +1921,7 @@ mod tests {
             &mut held,
             0x14,
             &[(0x300a, false, 1.0), (0x300d, false, 1.0)],
+            false,
             &mut emit,
         );
         // Holding Shift (0xA0) for L3 while CapsLock is down should NOT double-emit L3,
@@ -2122,15 +2114,15 @@ mod tests {
 
     #[test]
     fn native_input_and_keyboard_events_precedence() {
-        // Default: native mode on.
+        // Default: native mode on, including when VICTORY_KBM_PC=1 is set in run.conf (#931).
         assert!(native_input_enabled(None, None));
         assert!(native_input_enabled(Some(""), Some("0")));
-        // VICTORY_KBM_PC=1 opts out of native mode unless VICTORY_NATIVE_INPUT=1 overrides.
-        assert!(!native_input_enabled(None, Some("1")));
-        assert!(!native_input_enabled(None, Some(" true ")));
+        assert!(native_input_enabled(None, Some("1")));
+        assert!(native_input_enabled(None, Some(" true ")));
         assert!(native_input_enabled(Some("1"), Some("1")));
         // Explicit VICTORY_NATIVE_INPUT=0/false disables native mode.
         assert!(!native_input_enabled(Some("0"), None));
+        assert!(!native_input_enabled(Some("0"), Some("1")));
         assert!(!native_input_enabled(Some(" false "), None));
         assert!(!native_input_enabled(Some("off"), Some("0")));
 

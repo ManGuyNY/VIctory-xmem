@@ -762,9 +762,14 @@ pub(in crate::modules) fn window_message(
     }
 
     match msg {
-        wm::WM_INPUT if raw_motion(hwnd, lp) => {
-            // SAFETY: raw input handled above; Windows requires foreground input cleanup.
-            return Some(unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) });
+        wm::WM_INPUT => {
+            if WANTED.load(Relaxed) && !CAPTURE_ACTIVE.load(Relaxed) && !f1_open && !on_map {
+                acquire(hwnd);
+            }
+            if raw_motion(hwnd, lp) {
+                // SAFETY: raw input handled above; Windows requires foreground input cleanup.
+                return Some(unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) });
+            }
         }
         wm::WM_MOUSEWHEEL if native_input() => {
             let mut state = lock(&CAPTURE);
