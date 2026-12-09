@@ -92,8 +92,8 @@ fn menu_size(rows: usize) -> (u32, u32) {
 
 /// Layout size in units. One unit is a sixth of a regular-font character's
 /// width on both axes, so the panel always scales evenly.
-const FULL_SIZE: (u32, u32) = (672, 260);
-const COMPACT_SIZE: (u32, u32) = (450, 110);
+const FULL_SIZE: (u32, u32) = (278, 406);
+const COMPACT_SIZE: (u32, u32) = (260, 272);
 /// Gap to both screen edges of whichever corner the panel sits in.
 const MARGIN: i32 = 12;
 /// Character width in pixels, the panel's size, from smallest to largest.
@@ -523,7 +523,7 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 // split-complementary telemetry accents (signal teal #14C9B8, jade #2ED695,
 // electric azure #2EA3F2, amber-gold #FFB340).
 const COL_BG: COLORREF = rgb(BG_R, BG_G, BG_B);
-const COL_TRACK: COLORREF = rgb(26, 22, 24);
+const COL_TRACK: COLORREF = rgb(36, 31, 34);
 const COL_RULE: COLORREF = rgb(56, 49, 51);
 const COL_OTHER: COLORREF = rgb(107, 97, 100);
 const COL_DIM: COLORREF = rgb(171, 164, 162);
@@ -789,17 +789,21 @@ fn cpu_name() -> &'static str {
     })
 }
 
-/// `AMD Ryzen 7 9800X3D 8-Core` -> `AMD Ryzen 7 9800X3D` (compact line).
+/// `AMD Ryzen 7 9800X3D 8-Core` -> `Ryzen 7 9800X3D` (compact line).
 fn short_cpu(name: &str) -> &str {
-    match name.rsplit_once(' ') {
+    let trimmed = match name.rsplit_once(' ') {
         Some((head, last)) if last.ends_with("-Core") => head,
         _ => name,
-    }
+    };
+    ["AMD ", "Intel "]
+        .iter()
+        .find_map(|p| trimmed.strip_prefix(p))
+        .unwrap_or(trimmed)
 }
 
-/// `AMD Radeon RX 9070 XT (RADV GFX1201)` -> `RX 9070 XT (RADV GFX1201)`.
+/// `AMD Radeon RX 9070 XT (RADV GFX1201)` -> `RX 9070 XT` (compact line).
 fn short_gpu(name: &str) -> &str {
-    [
+    let trimmed = [
         "AMD Radeon ",
         "NVIDIA GeForce ",
         "Intel Arc ",
@@ -807,14 +811,27 @@ fn short_gpu(name: &str) -> &str {
     ]
     .iter()
     .find_map(|p| name.strip_prefix(p))
-    .unwrap_or(name)
+    .unwrap_or(name);
+    trimmed.split(" (").next().unwrap_or(trimmed)
 }
 
-/// A counter that stays within six characters: `21914`, `148k`, `12.8M`.
+/// Compact byte size: `96M`, `327M`, `2.0G`.
+fn fmt_bytes_short(b: u64) -> String {
+    let mb = b as f64 / (1u64 << 20) as f64;
+    if mb >= 1000.0 {
+        format!("{:.1}G", b as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{:.0}M", mb)
+    }
+}
+
+/// A counter that stays within five characters: `8420`, `31.9k`, `148k`, `1.3M`.
 fn count(n: u64) -> String {
-    if n < 100_000 {
+    if n < 10_000 {
         n.to_string()
-    } else if n < 10_000_000 {
+    } else if n < 100_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else if n < 1_000_000 {
         format!("{}k", (n + 500) / 1000)
     } else {
         format!("{:.1}M", n as f64 / 1e6)
@@ -824,7 +841,6 @@ fn count(n: u64) -> String {
 /// What renders the title's frame below the output size, and at what scale.
 struct Upscaler {
     scale: f32,
-    name: &'static str,
     short: &'static str,
 }
 
@@ -843,16 +859,15 @@ fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
-        let (label, short_label) = crate::external::upscaler_label();
-        let fsr = |scale, tier, short_tier| Upscaler {
+        let (_label, short_label) = crate::external::upscaler_label();
+        let fsr = |scale, short_tier| Upscaler {
             scale,
-            name: Box::leak(format!("{label} {tier}").into_boxed_str()),
             short: Box::leak(format!("{short_label} {short_tier}").into_boxed_str()),
         };
         match var("VICTORY_FSR").as_deref() {
-            Some("quality") => fsr(2.0 / 3.0, "Quality", "Q"),
-            Some("balanced") => fsr(1.0 / 1.7, "Balanced", "B"),
-            Some("performance") => fsr(0.5, "Performance", "P"),
+            Some("quality") => fsr(2.0 / 3.0, "Q"),
+            Some("balanced") => fsr(1.0 / 1.7, "B"),
+            Some("performance") => fsr(0.5, "P"),
             _ => {
                 let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
                 Upscaler {
@@ -860,7 +875,6 @@ fn upscaler() -> &'static Upscaler {
                         .and_then(|v| v.parse::<f32>().ok())
                         .filter(|s| (0.5..=1.0).contains(s))
                         .unwrap_or(2.0 / 3.0),
-                    name: if host { label } else { "Built in" },
                     short: if host { short_label } else { "Built in" },
                 }
             }
@@ -935,18 +949,15 @@ struct Snapshot {
     vram_bvh: u64,
     tex_alive_n: u64,
     tex_q_due: u64,
-    tex_q_wait: u64,
     tex_staging: u64,
     host_lists_alive: u64,
     um_ram: u64,
     um_vram: u64,
     um_inplace: u64,
     um_refused: u64,
-    private_bytes: u64,
     working_bytes: u64,
     sys_total: u64,
     sys_avail: u64,
-    commit_left: u64,
     mem_load_pct: u32,
     bars_ms: Vec<f32>,
 }
@@ -961,6 +972,7 @@ struct GdiSurface {
     dc: HDC,
     bmp: HBITMAP,
     old_bmp: HGDIOBJ,
+    font_hero: HFONT,
     font_head: HFONT,
     font_bold: HFONT,
     font_reg: HFONT,
@@ -975,6 +987,7 @@ impl Drop for GdiSurface {
         // SAFETY: resources created by `GdiSurface::new`.
         unsafe {
             let _ = SelectObject(self.dc, self.old_bmp);
+            let _ = DeleteObject(self.font_hero.into());
             let _ = DeleteObject(self.font_head.into());
             let _ = DeleteObject(self.font_bold.into());
             let _ = DeleteObject(self.font_reg.into());
@@ -1063,9 +1076,11 @@ impl GdiSurface {
             let (font_reg, em, ten_chars) = font_for_advance(dc, face, advance);
             let font_bold = make_font(em, FW_BOLD.0 as i32, face);
             let font_head = make_font((em * 6 + 2) / 5, FW_BOLD.0 as i32, face);
+            let font_hero = make_font((em * 8 + 2) / 5, FW_BOLD.0 as i32, face);
             let unit = |v: u32| ((v as i32 * ten_chars * 2 + 60).div_euclid(120)) as u32;
             let (w, h) = (unit(wide), unit(tall));
             let free = || {
+                let _ = DeleteObject(font_hero.into());
                 let _ = DeleteObject(font_head.into());
                 let _ = DeleteObject(font_bold.into());
                 let _ = DeleteObject(font_reg.into());
@@ -1104,6 +1119,7 @@ impl GdiSurface {
                 dc,
                 bmp,
                 old_bmp,
+                font_hero,
                 font_head,
                 font_bold,
                 font_reg,
@@ -1165,7 +1181,7 @@ impl GdiSurface {
                 left,
                 top: self.px(y),
                 right: left + avail,
-                bottom: self.px(y + 20),
+                bottom: self.px(y + 32),
             };
             DrawTextW(
                 self.dc,
@@ -1199,29 +1215,67 @@ impl GdiSurface {
         self.text(font, right_x - need_u, y, need_u, s, col)
     }
 
-    fn section(&self, x: i32, y: i32, col_w: i32, title: &str) {
-        self.fill_rect(x, y + 1, x + 3, y + 9, COL_ORANGE);
-        let used = self.text(self.font_bold, x + 6, y, col_w - 8, title, COL_WHITE);
-        let after = x + 6 + used + 5;
-        let mid_y = y + 5;
-        if after < x + col_w - 2 {
-            self.fill_rect(after, mid_y, x + col_w - 2, mid_y + 1, COL_RULE);
+    /// Header line for a horizontal metric bar: bold white title and optional
+    /// sub-tag on the left, bold value right-aligned at `x + w`.
+    fn bar_header(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        title: &str,
+        tag: Option<(&str, COLORREF)>,
+        right: &str,
+        right_col: COLORREF,
+    ) {
+        let right_x = x + w;
+        let rw = self.text_right(self.font_bold, right_x, y, (w - 30).max(20), right, right_col);
+        let left_lim = (right_x - rw - 6).max(x + 20);
+        let tw = self.text(self.font_bold, x, y, left_lim - x, title, COL_WHITE);
+        if let Some((t, col)) = tag {
+            let tx = x + tw + 6;
+            let rem = left_lim - tx;
+            if rem > 12 {
+                let font = if col == COL_DIM {
+                    self.font_reg
+                } else {
+                    self.font_bold
+                };
+                self.text(font, tx, y, rem, t, col);
+            }
         }
     }
 
-    /// Label (12 characters) and value (the rest of the column, 22
-    /// characters at the full panel's 210-unit columns).
-    fn kv(&self, x: i32, y: i32, col_w: i32, label: &str, val: &str, col: COLORREF) {
-        let val_x = x + 75;
-        self.text(self.font_reg, x + 3, y, 70, label, COL_DIM);
-        self.text(
-            self.font_reg,
-            val_x,
-            y,
-            (x + col_w - val_x - 2).max(20),
-            val,
-            col,
-        );
+    /// Row of colored legend swatches with an optional right-aligned status tag.
+    fn swatch_line(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        items: &[(COLORREF, &str, String)],
+        right: Option<(&str, COLORREF)>,
+        gap: i32,
+    ) {
+        let right_x = x + w;
+        let lim = if let Some((rtxt, rcol)) = right {
+            let font = if rcol == COL_DIM {
+                self.font_reg
+            } else {
+                self.font_bold
+            };
+            let rw = self.text_right(font, right_x, y, w / 2, rtxt, rcol);
+            right_x - rw - 6
+        } else {
+            right_x
+        };
+        let mut cur = x;
+        for (col, lbl, val) in items {
+            let rem = lim - cur;
+            if rem < 22 {
+                break;
+            }
+            let used = self.legend_swatch(cur, y, rem, *col, lbl, val);
+            cur += used + gap;
+        }
     }
 
     /// Stacked horizontal meter bar in `[x, x + w]` × `[y, y + h]`, scaled to
@@ -1354,17 +1408,17 @@ impl GdiSurface {
     fn footer_hints(&self, mut x: i32, y: i32, right_edge: i32, hints: &[(&str, &str)]) {
         for &(key, desc) in hints {
             let rem = right_edge - x;
-            if rem < 24 {
+            if rem < 20 {
                 break;
             }
             let u1 = self.text(self.font_bold, x, y, rem, key, COL_ORANGE);
             x += u1 + 3;
             let rem = right_edge - x;
-            if rem < 12 {
+            if rem < 10 {
                 break;
             }
             let u2 = self.text(self.font_reg, x, y, rem, desc, COL_DIM);
-            x += u2 + 12;
+            x += u2 + 8;
         }
     }
 
@@ -1427,40 +1481,21 @@ impl GdiSurface {
             return;
         }
 
-        // Hero FPS & frame-time header shared by compact and full modes.
-        self.fill_rect(10, 7, 13, 19, fcol);
-        let u_fps = self.text(self.font_head, 17, 6, 38, &format!("{:.1}", s.fps), COL_WHITE);
-        self.text(self.font_reg, 17 + u_fps + 3, 8, 20, "FPS", COL_DIM);
-        let u_ms = self.text(
-            self.font_head,
-            84,
-            6,
-            39,
-            &format!("{:.1}", s.ms),
-            ms_col(s.ms),
-        );
-        self.text(self.font_reg, 84 + u_ms + 3, 8, 14, "ms", COL_DIM);
-        self.fill_rect(144, 7, 145, 19, COL_RULE);
+        let x0 = 10;
+        let right_lim = self.wide - 10;
+        let cw = right_lim - x0;
 
-        // The size the title renders at, the output size, and what scales it;
-        // just the size when it renders at the output size.
+        // Compact render -> output target string that fits cleanly in vertical cards.
         let sizes = |upscaler: &str| {
             let [ow, oh] = s.output_size;
             let [rw, rh] = s.render_size;
             if s.render_size == s.output_size {
                 format!("{ow}x{oh} [Native]")
             } else {
-                format!("{rw}x{rh} -> {ow}x{oh} [{upscaler}]")
+                format!("{rw}x{rh}->{ow}x{oh} [{upscaler}]")
             }
         };
 
-        let vram_pct = if s.vram_budget > 0 {
-            s.vram_used as f64 * 100.0 / s.vram_budget as f64
-        } else {
-            0.0
-        };
-        let gpu_idle = (s.c[1] / 1e3).min(s.ms);
-        let gpu_busy = (s.ms - gpu_idle).max(0.0);
         let hitch_col = if s.hitches_10s == 0 {
             COL_JADE
         } else {
@@ -1472,7 +1507,87 @@ impl GdiSurface {
             COL_TEAL
         };
 
-        // VRAM pool breakdown for the stacked meter.
+        // Shared vertical Hero Header: large FPS + status accent on left,
+        // frame time and mode/FG badge stacked flush-right.
+        self.fill_rect(x0, 7, x0 + 3, 25, fcol);
+        let u_fps = self.text(
+            self.font_hero,
+            x0 + 8,
+            5,
+            82,
+            &format!("{:.1}", s.fps),
+            COL_WHITE,
+        );
+        self.text(self.font_reg, x0 + 8 + u_fps + 2, 12, 24, "FPS", COL_DIM);
+
+        self.text_right(
+            self.font_head,
+            right_lim,
+            6,
+            96,
+            &format!("{:.1} ms", s.ms),
+            ms_col(s.ms),
+        );
+        if fg_tag != "FG:OFF" {
+            let fg_w = self.text_right(self.font_bold, right_lim, 18, 64, fg_tag, fg_col(fg_tag));
+            let dot_w = self.text_right(self.font_reg, right_lim - fg_w - 3, 18, 8, "·", COL_OTHER);
+            self.text_right(
+                self.font_bold,
+                right_lim - fg_w - dot_w - 6,
+                18,
+                60,
+                &s.mode_tag,
+                mode_col,
+            );
+        } else {
+            self.text_right(self.font_bold, right_lim, 18, 80, &s.mode_tag, mode_col);
+        }
+
+        // Brand + render -> output target subtitle shared across compact and full modes.
+        let u_brand = self.text(self.font_bold, x0, 31, 48, "VIctory", COL_ORANGE);
+        let sz = sizes(s.upscaler.short);
+        self.text_right(
+            self.font_bold,
+            right_lim,
+            31,
+            (cw - u_brand - 8).max(40),
+            &sz,
+            COL_AZURE,
+        );
+        self.fill_rect(x0, 43, right_lim, 44, COL_RULE);
+
+        // Precompute bar telemetry shared by compact and full vertical layouts.
+        let frame_us = (s.ms * 1000.0).max(1.0);
+        let gpu_idle = (s.c[1] / 1e3).min(s.ms);
+        let gpu_busy = (s.ms - gpu_idle).max(0.0);
+        let gpu_behind = (s.c[2] / 1e3).min(gpu_idle);
+        let gpu_pct = if s.ms > 0.0 {
+            (gpu_busy / s.ms * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let gpu_segments = [
+            ((gpu_busy * 1000.0).round() as u64, COL_TEAL),
+            ((gpu_behind * 1000.0).round() as u64, COL_ORANGE),
+        ];
+
+        let cpu_proc_u = (s.proc_cpu_pct.clamp(0.0, 100.0) * 10.0).round() as u64;
+        let cpu_other_pct = (s.sys_cpu_pct - s.proc_cpu_pct).clamp(0.0, 100.0);
+        let cpu_other_u = (cpu_other_pct * 10.0).round() as u64;
+        let cpu_other_col = if s.sys_cpu_pct >= 92.0 {
+            COL_RED
+        } else if s.sys_cpu_pct >= 80.0 {
+            COL_AMBER
+        } else {
+            COL_OTHER
+        };
+        let cpu_segments = [(cpu_proc_u, COL_ORANGE), (cpu_other_u, cpu_other_col)];
+
+        let vram_pct = if s.vram_budget > 0 {
+            s.vram_used as f64 * 100.0 / s.vram_budget as f64
+        } else {
+            0.0
+        };
         let vram_named = s
             .vram_tex
             .saturating_add(s.vram_rt)
@@ -1501,281 +1616,6 @@ impl GdiSurface {
         } else {
             ("Normal", COL_JADE)
         };
-
-        if compact {
-            let right_lim = self.wide - 10;
-            let fg_w = self.text_right(self.font_bold, right_lim, 8, 66, fg_tag, fg_col(fg_tag));
-            let sz = sizes(s.upscaler.short);
-            self.text(
-                self.font_bold,
-                151,
-                8,
-                (right_lim - 151 - fg_w - 8).max(40),
-                &sz,
-                COL_AZURE,
-            );
-
-            // Adaptive frame-time bar graph + right-aligned 1% / 0.1% lows beside it.
-            let (gw, _top_ms, _med) = self.graph(s, 10, 23, 105, 20);
-            let rx = 10 + gw + 9;
-            self.text(self.font_reg, rx, 23, 26, "1%", COL_DIM);
-            self.text_right(
-                self.font_bold,
-                right_lim,
-                23,
-                (right_lim - rx - 28).max(20),
-                &format!("{:.1} fps", s.low_1pct_fps),
-                fps_col(s.low_1pct_fps),
-            );
-            self.text(self.font_reg, rx, 34, 26, "0.1%", COL_DIM);
-            self.text_right(
-                self.font_bold,
-                right_lim,
-                34,
-                (right_lim - rx - 28).max(20),
-                &format!("{:.1} fps", s.low_01pct_fps),
-                fps_col(s.low_01pct_fps),
-            );
-
-            // Frame pacing & timing strip.
-            let mut tx = 10;
-            let timing: [(&str, String, COLORREF); 5] = [
-                ("Max", format!("{:.0}ms", s.worst_ms), ms_col(s.worst_ms)),
-                ("Hitch", s.hitches_10s.to_string(), hitch_col),
-                ("Sub", format!("{:.1}ms", s.c[0] / 1e3), ms_col(s.c[0] / 1e3)),
-                ("GPU", format!("{:.1}ms", gpu_busy), COL_TEXT),
-                ("Draws", count(s.c[9] as u64), COL_TEXT),
-            ];
-            for (idx, (lbl, val, col)) in timing.iter().enumerate() {
-                if idx > 0 {
-                    tx += self.text(self.font_reg, tx, 47, 10, "·", COL_OTHER) + 4;
-                }
-                let u1 = self.text(self.font_reg, tx, 47, right_lim - tx, lbl, COL_DIM);
-                tx += u1 + 3;
-                let u2 = self.text(self.font_bold, tx, 47, right_lim - tx, val, *col);
-                tx += u2 + 5;
-            }
-
-            // Stacked VRAM pool meter + CPU/RAM summary.
-            self.text(self.font_bold, 10, 61, 30, "VRAM", COL_WHITE);
-            self.text(
-                self.font_reg,
-                40,
-                61,
-                160,
-                &format!(
-                    "{:.1}/{:.1} GB ({:.0}%)",
-                    gb(s.vram_used),
-                    gb(s.vram_budget),
-                    vram_pct
-                ),
-                pct_col(vram_pct, 82.0, 91.0),
-            );
-            self.text(self.font_bold, 224, 61, 24, "RAM", COL_WHITE);
-            self.text(
-                self.font_reg,
-                250,
-                61,
-                74,
-                &format!("{:.1}/{:.0}G", gb(s.working_bytes), gb(s.sys_total)),
-                COL_TEXT,
-            );
-            let cpu_val = format!("{:.0}% ({:.1}c)", s.proc_cpu_pct, s.proc_cores);
-            let cpu_w = self.text_right(
-                self.font_reg,
-                right_lim,
-                61,
-                84,
-                &cpu_val,
-                pct_col(s.proc_cpu_pct, 65.0, 85.0),
-            );
-            self.text_right(self.font_bold, right_lim - cpu_w - 4, 61, 24, "CPU", COL_WHITE);
-            self.meter(
-                10,
-                73,
-                self.wide - 20,
-                6,
-                vram_scale,
-                &vram_segments,
-                Some(s.vram_budget),
-            );
-
-            let mut lx = 10;
-            for (col, lbl, val) in [
-                (COL_ORANGE, "Tex", format!("{:.1}G", gb(s.vram_tex))),
-                (COL_TEAL, "RT", format!("{:.1}G", gb(s.vram_rt))),
-                (COL_AZURE, "Buf", format!("{:.1}G", gb(s.vram_buf))),
-                (COL_RED, "BVH", format!("{:.1}G", gb(s.vram_bvh))),
-                (COL_JADE, "Free", format!("{:.1}G", gb(s.sys_avail))),
-            ] {
-                let used = self.legend_swatch(lx, 82, right_lim - lx, col, lbl, &val);
-                lx += used + 12;
-            }
-
-            self.fill_rect(10, 94, right_lim, 95, COL_RULE);
-            let tag_w = self.text_right(self.font_bold, right_lim, 97, 60, &s.mode_tag, mode_col);
-            let hw = format!("{} · {}", short_cpu(s.cpu), short_gpu(&s.adapter));
-            self.text(self.font_reg, 10, 97, right_lim - 10 - tag_w - 8, &hw, COL_DIM);
-            return;
-        }
-
-        // ── Full Mode: Brand Header Strip ──
-        let right_lim = self.wide - 10;
-        let fg_w = self.text_right(self.font_bold, right_lim, 8, 66, fg_tag, fg_col(fg_tag));
-        let mut hx = 151;
-        let u = self.text(self.font_bold, hx, 8, 48, "VIctory", COL_ORANGE);
-        hx += u + 4;
-        let u = self.text(
-            self.font_reg,
-            hx,
-            8,
-            (right_lim - hx).min(78),
-            env!("VICTORY_BUILD"),
-            COL_DIM,
-        );
-        hx += u + 6;
-        hx += self.text(self.font_reg, hx, 8, 8, "·", COL_OTHER) + 5;
-        let u = self.text(self.font_bold, hx, 8, 56, &s.mode_tag, mode_col);
-        hx += u + 6;
-        hx += self.text(self.font_reg, hx, 8, 8, "·", COL_OTHER) + 5;
-        let sz = sizes(s.upscaler.name);
-        self.text(
-            self.font_bold,
-            hx,
-            8,
-            (right_lim - hx - fg_w - 10).max(40),
-            &sz,
-            COL_AZURE,
-        );
-
-        // ── Hardware Line: CPU, GPU, RAM ──
-        self.fill_rect(10, 21, right_lim, 22, COL_RULE);
-        let mut x = 10;
-        for (label, value) in [
-            ("CPU", s.cpu.to_owned()),
-            ("GPU", s.adapter.clone()),
-            ("RAM", format!("{:.1} GB", gb(s.sys_total))),
-        ] {
-            let room = right_lim - x;
-            if room < 30 {
-                break;
-            }
-            self.text(self.font_bold, x, 24, 22, label, COL_ORANGE);
-            x += 23;
-            let used = self.text(self.font_reg, x, 24, room - 23, &value, COL_TEXT);
-            x += used + 16;
-        }
-        self.fill_rect(10, 36, right_lim, 37, COL_RULE);
-
-        // ── Visual Telemetry Strip: Frame-Time Graph (Left) | Memory Meters (Right) ──
-        let gx = 10;
-        let (gw, top_ms, median_ms) = self.graph(s, gx, 50, 107, 22);
-        let left_end = gx + gw;
-        self.text(self.font_bold, gx, 39, 64, "FRAME TIME", COL_WHITE);
-        self.text(
-            self.font_reg,
-            gx + 66,
-            39,
-            66,
-            &format!("0-{:.0}ms", top_ms),
-            COL_DIM,
-        );
-        let hitch_s = match s.last_hitch {
-            Some((hms, ago)) => format!("Hitch {} ({:.0}ms, {}s ago)", s.hitches_10s, hms, ago),
-            None => "Hitches: 0".to_owned(),
-        };
-        self.text_right(
-            self.font_bold,
-            left_end,
-            39,
-            (left_end - (gx + 130)).max(40),
-            &hitch_s,
-            hitch_col,
-        );
-
-        let mut sx = gx;
-        for (lbl, val, col) in [
-            ("1%", format!("{:.1}", s.low_1pct_fps), fps_col(s.low_1pct_fps)),
-            ("0.1%", format!("{:.1}", s.low_01pct_fps), fps_col(s.low_01pct_fps)),
-            ("Max", format!("{:.0}ms", s.worst_ms), ms_col(s.worst_ms)),
-            ("Med", format!("{:.1}ms", median_ms), COL_TEXT),
-        ] {
-            let u1 = self.text(self.font_reg, sx, 75, left_end - sx, lbl, COL_DIM);
-            sx += u1 + 3;
-            let u2 = self.text(self.font_bold, sx, 75, left_end - sx, &val, col);
-            sx += u2 + 11;
-        }
-
-        // Divider between graph half and memory-meter half.
-        self.fill_rect(339, 39, 340, 86, COL_RULE);
-
-        let mx = 348;
-        let mw = right_lim - mx;
-        self.text(self.font_bold, mx, 39, 28, "VRAM", COL_WHITE);
-        self.text(
-            self.font_bold,
-            mx + 30,
-            39,
-            162,
-            &format!(
-                "{:.2}/{:.2} GB ({:.0}%)",
-                gb(s.vram_used),
-                gb(s.vram_budget),
-                vram_pct
-            ),
-            pct_col(vram_pct, 82.0, 91.0),
-        );
-        self.text_right(
-            self.font_reg,
-            right_lim,
-            39,
-            mw - 196,
-            &format!("Shared {:.1}G", gb(s.shared_used)),
-            COL_DIM,
-        );
-        self.meter(
-            mx,
-            51,
-            mw,
-            7,
-            vram_scale,
-            &vram_segments,
-            Some(s.vram_budget),
-        );
-
-        let mut lx = mx;
-        for (col, lbl, val) in [
-            (COL_ORANGE, "Tex", format!("{:.1}G", gb(s.vram_tex))),
-            (COL_TEAL, "RT", format!("{:.1}G", gb(s.vram_rt))),
-            (COL_AZURE, "Buf", format!("{:.1}G", gb(s.vram_buf))),
-            (COL_RED, "BVH", format!("{:.1}G", gb(s.vram_bvh))),
-        ] {
-            let used = self.legend_swatch(lx, 61, right_lim - lx, col, lbl, &val);
-            lx += used + 9;
-        }
-
-        self.text(self.font_bold, mx, 72, 24, "RAM", COL_WHITE);
-        self.text(
-            self.font_reg,
-            mx + 26,
-            72,
-            164,
-            &format!(
-                "{:.1}/{:.1} GB ({:.0}%)",
-                gb(sys_used),
-                gb(s.sys_total),
-                sys_pct
-            ),
-            pct_col(sys_pct, 80.0, 90.0),
-        );
-        self.text_right(
-            self.font_bold,
-            right_lim,
-            72,
-            mw - 188,
-            &format!("{:.1}G free · {pressure}", gb(s.sys_avail)),
-            pcol,
-        );
         let proc_ram = s.working_bytes.min(sys_used);
         let os_ram = sys_used.saturating_sub(proc_ram);
         let os_col = if sys_pct >= 90.0 {
@@ -1785,330 +1625,505 @@ impl GdiSurface {
         } else {
             COL_OTHER
         };
-        self.meter(
-            mx,
-            83,
-            mw,
-            4,
-            s.sys_total.max(sys_used).max(1),
-            &[(proc_ram, COL_AZURE), (os_ram, os_col)],
-            None,
-        );
+        let ram_segments = [(proc_ram, COL_AZURE), (os_ram, os_col)];
 
-        self.fill_rect(10, 89, right_lim, 90, COL_RULE);
-
-        // ── Three Diagnostics Columns (evenly aligned top & bottom groups) ──
-        let col_w = 210;
-        let c1 = 10;
-        let c2 = c1 + col_w + 11;
-        let c3 = c2 + col_w + 11;
-        let r = |row: i32| {
-            if row < 6 {
-                93 + row * 12
-            } else {
-                170 + (row - 6) * 12
-            }
+        let um_total = s.um_vram.saturating_add(s.um_ram);
+        let um_vram_pct = if um_total > 0 {
+            s.um_vram as f64 * 100.0 / um_total as f64
+        } else {
+            0.0
         };
-        self.fill_rect(c1 + col_w + 5, 93, c1 + col_w + 6, 240, COL_RULE);
-        self.fill_rect(c2 + col_w + 5, 93, c2 + col_w + 6, 240, COL_RULE);
+        let um_segments = [(s.um_vram, COL_TEAL), (s.um_ram, COL_AMBER)];
 
-        // ── Column 1: Frames & CPU ──
-        self.section(c1, r(0), col_w, "Frames");
-        self.kv(
-            c1,
-            r(1),
-            col_w,
-            "1% low",
-            &format!("{:.1} FPS", s.low_1pct_fps),
-            fps_col(s.low_1pct_fps),
-        );
-        self.kv(
-            c1,
-            r(2),
-            col_w,
-            "0.1% low",
-            &format!("{:.1} FPS", s.low_01pct_fps),
-            fps_col(s.low_01pct_fps),
-        );
-        self.kv(
-            c1,
-            r(3),
-            col_w,
-            "Worst",
-            &format!("{:.1} ms", s.worst_ms),
-            ms_col(s.worst_ms),
-        );
-        self.kv(
-            c1,
-            r(4),
-            col_w,
-            "Output",
-            &format!("{}x{}", s.output_size[0], s.output_size[1]),
-            COL_TEXT,
-        );
-        self.kv(
-            c1,
-            r(5),
-            col_w,
-            "Dropped",
-            &format!("{} draws", count(s.dropped)),
-            if s.dropped == 0 {
-                COL_JADE
+        if compact {
+            // 1. Adaptive Frame-Time Bar Graph + Header & Lows Strip.
+            self.fill_rect(x0, 48, x0 + 2, 55, COL_ORANGE);
+            let u_ft = self.text(self.font_bold, x0 + 5, 47, 68, "FRAME TIME", COL_WHITE);
+            let (_gw, top_ms, median_ms) = self.graph(s, x0, 59, 80, 26);
+            self.text(
+                self.font_reg,
+                x0 + 5 + u_ft + 4,
+                47,
+                50,
+                &format!("0-{:.0}ms", top_ms),
+                COL_DIM,
+            );
+            let hitch_short = if s.hitches_10s == 0 {
+                "0 hitches".to_owned()
             } else {
-                COL_ORANGE
-            },
+                format!("{} hitch", s.hitches_10s)
+            };
+            self.text_right(
+                self.font_bold,
+                right_lim,
+                47,
+                (cw - u_ft - 58).max(40),
+                &hitch_short,
+                hitch_col,
+            );
+
+            let mut sx = x0;
+            for (lbl, val, col) in [
+                ("1%", format!("{:.1}", s.low_1pct_fps), fps_col(s.low_1pct_fps)),
+                ("0.1%", format!("{:.1}", s.low_01pct_fps), fps_col(s.low_01pct_fps)),
+                ("Max", format!("{:.0}ms", s.worst_ms), ms_col(s.worst_ms)),
+                ("Med", format!("{:.1}", median_ms), COL_TEXT),
+            ] {
+                let u1 = self.text(self.font_reg, sx, 88, (right_lim - sx).max(0), lbl, COL_DIM);
+                sx += u1 + 3;
+                let u2 = self.text(self.font_bold, sx, 88, (right_lim - sx).max(0), &val, col);
+                sx += u2 + 8;
+            }
+            self.fill_rect(x0, 100, right_lim, 101, COL_RULE);
+
+            // 2. GPU Activity Bar.
+            self.bar_header(
+                x0,
+                104,
+                cw,
+                "GPU",
+                None,
+                &format!("{:.0}% · {:.1}ms · {} dr", gpu_pct, gpu_busy, count(s.c[9] as u64)),
+                COL_TEAL,
+            );
+            self.meter(x0, 116, cw, 7, frame_us.round() as u64, &gpu_segments, None);
+
+            // 3. CPU Load Bar.
+            self.bar_header(
+                x0,
+                128,
+                cw,
+                "CPU",
+                None,
+                &format!(
+                    "{:.0}% ({:.1}c) · {:.0}% sys",
+                    s.proc_cpu_pct, s.proc_cores, s.sys_cpu_pct
+                ),
+                pct_col(s.proc_cpu_pct, 65.0, 85.0),
+            );
+            self.meter(x0, 140, cw, 7, 1000, &cpu_segments, None);
+
+            // 4. Stacked VRAM Pool Meter.
+            self.bar_header(
+                x0,
+                152,
+                cw,
+                "VRAM",
+                None,
+                &format!(
+                    "{:.1}/{:.1}G ({:.0}%)",
+                    gb(s.vram_used),
+                    gb(s.vram_budget),
+                    vram_pct
+                ),
+                pct_col(vram_pct, 82.0, 91.0),
+            );
+            self.meter(
+                x0,
+                164,
+                cw,
+                8,
+                vram_scale,
+                &vram_segments,
+                Some(s.vram_budget),
+            );
+            self.swatch_line(
+                x0,
+                175,
+                cw,
+                &[
+                    (COL_ORANGE, "Tex", format!("{:.1}G", gb(s.vram_tex))),
+                    (COL_TEAL, "RT", format!("{:.1}G", gb(s.vram_rt))),
+                    (COL_AZURE, "Buf", format!("{:.1}G", gb(s.vram_buf))),
+                    (COL_RED, "BVH", format!("{:.1}G", gb(s.vram_bvh))),
+                ],
+                None,
+                7,
+            );
+
+            // 5. System RAM Meter.
+            self.bar_header(
+                x0,
+                190,
+                cw,
+                "RAM",
+                Some((pressure, pcol)),
+                &format!(
+                    "{:.1}/{:.1}G ({:.0}%)",
+                    gb(sys_used),
+                    gb(s.sys_total),
+                    sys_pct
+                ),
+                pct_col(sys_pct, 80.0, 90.0),
+            );
+            self.meter(
+                x0,
+                202,
+                cw,
+                7,
+                s.sys_total.max(sys_used).max(1),
+                &ram_segments,
+                None,
+            );
+            self.swatch_line(
+                x0,
+                212,
+                cw,
+                &[
+                    (COL_AZURE, "VIctory", format!("{:.1}G", gb(proc_ram))),
+                    (os_col, "OS", format!("{:.1}G", gb(os_ram))),
+                ],
+                Some((&format!("{:.1}G free", gb(s.sys_avail)), pcol)),
+                8,
+            );
+
+            // 6. xmem Pool Split Bar.
+            self.bar_header(
+                x0,
+                227,
+                cw,
+                "XMEM",
+                None,
+                &format!(
+                    "V {:.1}G · R {:.1}G ({:.0}%)",
+                    gb(s.um_vram),
+                    gb(s.um_ram),
+                    um_vram_pct
+                ),
+                COL_TEAL,
+            );
+            self.meter(x0, 239, cw, 6, um_total.max(1), &um_segments, None);
+
+            // Hardware Footer.
+            self.fill_rect(x0, 250, right_lim, 251, COL_RULE);
+            let hw = format!("{} · {}", short_cpu(s.cpu), short_gpu(&s.adapter));
+            self.text(self.font_reg, x0, 254, cw, &hw, COL_DIM);
+            return;
+        }
+
+        // ── Full Mode: Vertical Bar-First Telemetry Card ──
+        // ── 1. Frame-Time Sparkline Graph & Pacing ──
+        self.fill_rect(x0, 48, x0 + 2, 55, COL_ORANGE);
+        let u_ft = self.text(self.font_bold, x0 + 5, 47, 68, "FRAME TIME", COL_WHITE);
+        let (_gw, top_ms, median_ms) = self.graph(s, x0, 59, 86, 28);
+        self.text(
+            self.font_reg,
+            x0 + 5 + u_ft + 5,
+            47,
+            52,
+            &format!("0-{:.0}ms", top_ms),
+            COL_DIM,
+        );
+        let hitch_s = match s.last_hitch {
+            Some((hms, _ago)) => format!("{} hitch · {:.0}ms", s.hitches_10s, hms),
+            None => "0 hitches".to_owned(),
+        };
+        self.text_right(
+            self.font_bold,
+            right_lim,
+            47,
+            (cw - u_ft - 60).max(40),
+            &hitch_s,
+            hitch_col,
         );
 
-        self.section(c1, r(6), col_w, "CPU");
-        self.kv(
-            c1,
-            r(7),
-            col_w,
-            "VIctory",
-            &format!("{:.0}% ({:.1} cores)", s.proc_cpu_pct, s.proc_cores),
-            pct_col(s.proc_cpu_pct, 65.0, 85.0),
-        );
-        self.kv(
-            c1,
-            r(8),
-            col_w,
-            "Machine",
-            &format!("{:.0}%", s.sys_cpu_pct),
-            pct_col(s.sys_cpu_pct, 75.0, 92.0),
-        );
-        self.kv(
-            c1,
-            r(9),
-            col_w,
-            "Submit",
-            &format!("{:.1} ms/f", s.c[0] / 1e3),
-            ms_col(s.c[0] / 1e3),
-        );
-        self.kv(
-            c1,
-            r(10),
-            col_w,
-            "Copy prep",
-            &format!("{:.1} ms/f", s.c[4] / 1e3),
-            ms_col(s.c[4] / 1e3 * 1.4),
-        );
-        self.kv(
-            c1,
-            r(11),
-            col_w,
-            "xmem pool",
-            &format!("V {:.1} GB  R {:.1} GB", gb(s.um_vram), gb(s.um_ram)),
+        let mut sx = x0;
+        for (lbl, val, col) in [
+            ("1%", format!("{:.1}", s.low_1pct_fps), fps_col(s.low_1pct_fps)),
+            ("0.1%", format!("{:.1}", s.low_01pct_fps), fps_col(s.low_01pct_fps)),
+            ("Max", format!("{:.0}ms", s.worst_ms), ms_col(s.worst_ms)),
+            ("Med", format!("{:.1}ms", median_ms), COL_TEXT),
+        ] {
+            let u1 = self.text(self.font_reg, sx, 90, (right_lim - sx).max(0), lbl, COL_DIM);
+            sx += u1 + 3;
+            let u2 = self.text(self.font_bold, sx, 90, (right_lim - sx).max(0), &val, col);
+            sx += u2 + 9;
+        }
+        self.fill_rect(x0, 103, right_lim, 104, COL_RULE);
+
+        // ── 2. GPU Activity Bar ──
+        self.bar_header(
+            x0,
+            107,
+            cw,
+            "GPU",
+            None,
+            &format!("{:.0}% · {:.1}ms · {} dr", gpu_pct, gpu_busy, count(s.c[9] as u64)),
             COL_TEAL,
         );
+        self.meter(x0, 119, cw, 7, frame_us.round() as u64, &gpu_segments, None);
+        let up_mb = mb(s.c[8] as u64 + s.c[7] as u64);
+        let gpu_right = if s.dropped > 0 {
+            (format!("Drop {}", count(s.dropped)), COL_ORANGE)
+        } else {
+            (format!("{:.0} MB/f", up_mb), COL_DIM)
+        };
+        let gpu_swatches = if gpu_behind >= 0.2 {
+            [
+                (COL_TEAL, "Busy", format!("{:.1}ms", gpu_busy)),
+                (COL_ORANGE, "Stv", format!("{:.1}ms", gpu_behind)),
+            ]
+        } else {
+            [
+                (COL_TEAL, "Busy", format!("{:.1}ms", gpu_busy)),
+                (COL_OTHER, "Idle", format!("{:.1}ms", gpu_idle)),
+            ]
+        };
+        self.swatch_line(
+            x0,
+            129,
+            cw,
+            &gpu_swatches,
+            Some((&gpu_right.0, gpu_right.1)),
+            10,
+        );
 
-        // ── Column 2: GPU & GPU Memory ──
-        self.section(c2, r(0), col_w, "GPU");
-        self.kv(
-            c2,
-            r(1),
-            col_w,
-            "Draws",
-            &format!("{}/f", count(s.c[9] as u64)),
-            COL_TEXT,
+        // ── 3. Submit / Translation Pipeline Bar ──
+        let sub_work_us = s.c[0].max(0.0);
+        let prep_us = s.c[4].max(0.0).min(sub_work_us);
+        let tex_us = s.c[6].max(0.0).min((sub_work_us - prep_us).max(0.0));
+        let trn_us = (sub_work_us - prep_us - tex_us).max(0.0);
+        let wait_us = s.c[3].max(0.0);
+        let sub_total_us = sub_work_us + wait_us;
+        let sub_pct = (sub_total_us / frame_us * 100.0).clamp(0.0, 999.0);
+        let sub_scale = frame_us.max(sub_total_us).round() as u64;
+        let sub_mark = (sub_total_us > frame_us * 1.02).then_some(frame_us.round() as u64);
+        let sub_segments = [
+            (trn_us.round() as u64, COL_AZURE),
+            (prep_us.round() as u64, COL_ORANGE),
+            (tex_us.round() as u64, COL_AMBER),
+            (wait_us.round() as u64, COL_RED),
+        ];
+        self.bar_header(
+            x0,
+            143,
+            cw,
+            "SUBMIT",
+            None,
+            &format!("{:.1}/{:.1}ms ({:.0}%)", sub_total_us / 1e3, s.ms, sub_pct),
+            pct_col(sub_pct, 75.0, 92.0),
         );
-        self.kv(
-            c2,
-            r(2),
-            col_w,
-            "GPU / Wait",
-            &format!("{:.1} / {:.1} ms", gpu_busy, s.c[3] / 1e3),
-            COL_TEXT,
+        self.meter(x0, 155, cw, 6, sub_scale.max(1), &sub_segments, sub_mark);
+        self.swatch_line(
+            x0,
+            164,
+            cw,
+            &[
+                (COL_AZURE, "Trn", format!("{:.1}", trn_us / 1e3)),
+                (COL_ORANGE, "Prep", format!("{:.1}", s.c[4] / 1e3)),
+                (COL_AMBER, "Tex", format!("{:.1}", s.c[6] / 1e3)),
+                (COL_RED, "Wait", format!("{:.1}", wait_us / 1e3)),
+            ],
+            None,
+            8,
         );
-        self.kv(
-            c2,
-            r(3),
-            col_w,
-            "Prep / Tex",
-            &format!("{:.1} / {:.1} ms", s.c[4] / 1e3, s.c[6] / 1e3),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(4),
-            col_w,
-            "Transfers",
-            &format!("{:.1} MB/f up", mb(s.c[8] as u64 + s.c[7] as u64)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(5),
-            col_w,
-            "xmem maps",
+
+        // ── 4. CPU Load Bar ──
+        self.bar_header(
+            x0,
+            178,
+            cw,
+            "CPU",
+            None,
             &format!(
-                "{} direct / {} ref",
-                count(s.um_inplace),
-                count(s.um_refused)
+                "{:.0}% ({:.1}c) · {:.0}% sys",
+                s.proc_cpu_pct, s.proc_cores, s.sys_cpu_pct
             ),
-            if s.um_refused == 0 {
-                COL_JADE
-            } else {
-                COL_ORANGE
-            },
+            pct_col(s.proc_cpu_pct, 65.0, 85.0),
         );
+        self.meter(x0, 190, cw, 6, 1000, &cpu_segments, None);
+        self.swatch_line(
+            x0,
+            199,
+            cw,
+            &[
+                (COL_ORANGE, "VIctory", format!("{:.0}%", s.proc_cpu_pct)),
+                (cpu_other_col, "Sys", format!("{:.0}%", cpu_other_pct)),
+            ],
+            Some((&format!("HUD {:.0}us", s.overlay_us), COL_DIM)),
+            10,
+        );
+        self.fill_rect(x0, 212, right_lim, 213, COL_RULE);
 
-        self.section(c2, r(6), col_w, "GPU Memory");
-        self.kv(
-            c2,
-            r(7),
-            col_w,
+        // ── 5. VRAM Pool Stacked Meter ──
+        let shr_tag = format!("Shr {:.1}G", gb(s.shared_used));
+        self.bar_header(
+            x0,
+            216,
+            cw,
             "VRAM",
+            Some((&shr_tag, COL_DIM)),
             &format!(
-                "{:.2}/{:.2} GB ({:.0}%)",
+                "{:.1}/{:.1}G ({:.0}%)",
                 gb(s.vram_used),
                 gb(s.vram_budget),
                 vram_pct
             ),
             pct_col(vram_pct, 82.0, 91.0),
         );
-        self.kv(
-            c2,
-            r(8),
-            col_w,
-            "Shared GPU",
-            &format!("{:.2} GB", gb(s.shared_used)),
-            COL_TEXT,
+        self.meter(
+            x0,
+            228,
+            cw,
+            8,
+            vram_scale,
+            &vram_segments,
+            Some(s.vram_budget),
         );
-        self.kv(
-            c2,
-            r(9),
-            col_w,
-            "RT / Tex",
-            &format!("{:.2} / {:.2} GB", gb(s.vram_rt), gb(s.vram_tex)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(10),
-            col_w,
-            "Buf / BVH",
-            &format!("{:.2} / {:.2} GB", gb(s.vram_buf), gb(s.vram_bvh)),
-            COL_TEXT,
-        );
-        self.kv(
-            c2,
-            r(11),
-            col_w,
-            "Tex queue",
-            &format!("{} due / {} wait", count(s.tex_q_due), count(s.tex_q_wait)),
-            if s.tex_q_due > 400 {
-                COL_ORANGE
-            } else {
-                COL_JADE
-            },
+        self.swatch_line(
+            x0,
+            239,
+            cw,
+            &[
+                (COL_ORANGE, "Tex", format!("{:.1}G", gb(s.vram_tex))),
+                (COL_TEAL, "RT", format!("{:.1}G", gb(s.vram_rt))),
+                (COL_AZURE, "Buf", format!("{:.1}G", gb(s.vram_buf))),
+                (COL_RED, "BVH", format!("{:.1}G", gb(s.vram_bvh))),
+            ],
+            None,
+            8,
         );
 
-        // ── Column 3: Translation & System Memory ──
-        self.section(c3, r(0), col_w, "Translation");
-        self.kv(
-            c3,
-            r(1),
-            col_w,
-            "Tex alive",
-            &format!("{} handles", count(s.tex_alive_n)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(2),
-            col_w,
-            "Tex staging",
-            &format!("{:.0} MB", mb(s.tex_staging)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(3),
-            col_w,
-            "Host lists",
-            &format!("{} alive", count(s.host_lists_alive)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(4),
-            col_w,
-            "HUD cost",
-            &format!("{:.0} us/f", s.overlay_us),
-            COL_DIM,
-        );
-        let render_str = if s.render_size == s.output_size {
-            format!("{}x{} (Native)", s.render_size[0], s.render_size[1])
-        } else {
-            format!(
-                "{}x{} ({:.0}%)",
-                s.render_size[0],
-                s.render_size[1],
-                f64::from(s.upscaler.scale) * 100.0
-            )
-        };
-        self.kv(c3, r(5), col_w, "Render", &render_str, COL_AZURE);
-
-        self.section(c3, r(6), col_w, "Process & System");
-        self.kv(
-            c3,
-            r(7),
-            col_w,
-            "Private",
-            &format!("{:.2} GB", gb(s.private_bytes)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(8),
-            col_w,
-            "Working set",
-            &format!("{:.2} GB", gb(s.working_bytes)),
-            COL_TEXT,
-        );
-        self.kv(
-            c3,
-            r(9),
-            col_w,
-            "System RAM",
+        // ── 6. System RAM Stacked Meter ──
+        self.bar_header(
+            x0,
+            253,
+            cw,
+            "RAM",
+            Some((pressure, pcol)),
             &format!(
-                "{:.1}/{:.1} GB ({:.0}%)",
+                "{:.1}/{:.1}G ({:.0}%)",
                 gb(sys_used),
                 gb(s.sys_total),
                 sys_pct
             ),
             pct_col(sys_pct, 80.0, 90.0),
         );
-        self.kv(
-            c3,
-            r(10),
-            col_w,
-            "Available",
-            &format!("{:.2} GB ({pressure})", gb(s.sys_avail)),
-            pcol,
+        self.meter(
+            x0,
+            265,
+            cw,
+            7,
+            s.sys_total.max(sys_used).max(1),
+            &ram_segments,
+            None,
         );
-        self.kv(
-            c3,
-            r(11),
-            col_w,
-            "Commit left",
-            &format!("{:.1} GB", gb(s.commit_left)),
+        self.swatch_line(
+            x0,
+            275,
+            cw,
+            &[
+                (COL_AZURE, "VIctory", format!("{:.1}G", gb(proc_ram))),
+                (os_col, "OS", format!("{:.1}G", gb(os_ram))),
+            ],
+            Some((&format!("{:.1}G free", gb(s.sys_avail)), pcol)),
+            10,
+        );
+        self.fill_rect(x0, 288, right_lim, 289, COL_RULE);
+
+        // ── 7. xmem Unified Pool Split Bar ──
+        let um_col = if um_vram_pct >= 25.0 {
+            COL_TEAL
+        } else {
+            COL_AMBER
+        };
+        self.bar_header(
+            x0,
+            292,
+            cw,
+            "XMEM",
+            None,
+            &format!("{:.1}G · {:.0}% VRAM", gb(um_total), um_vram_pct),
+            um_col,
+        );
+        self.meter(x0, 304, cw, 7, um_total.max(1), &um_segments, None);
+        let map_status = if s.um_refused == 0 {
+            (format!("{} dir", count(s.um_inplace)), COL_JADE)
+        } else {
+            (
+                format!("{}/{} ref", count(s.um_inplace), count(s.um_refused)),
+                COL_ORANGE,
+            )
+        };
+        self.swatch_line(
+            x0,
+            314,
+            cw,
+            &[
+                (COL_TEAL, "VRAM", format!("{:.1}G", gb(s.um_vram))),
+                (COL_AMBER, "RAM", format!("{:.1}G", gb(s.um_ram))),
+            ],
+            Some((&map_status.0, map_status.1)),
+            10,
+        );
+        self.fill_rect(x0, 327, right_lim, 328, COL_RULE);
+
+        // ── 8. Texture Streaming & Host Lists Micro-Strip ──
+        let lists_w = self.text_right(
+            self.font_reg,
+            right_lim,
+            331,
+            72,
+            &format!("{} lists", count(s.host_lists_alive)),
+            COL_DIM,
+        );
+        let tex_lim = right_lim - lists_w - 6;
+        let mut tx = x0;
+        tx += self.text(self.font_bold, tx, 331, 24, "TEX", COL_DIM) + 5;
+        tx += self.text(
+            self.font_reg,
+            tx,
+            331,
+            (tex_lim - tx).max(0),
+            &count(s.tex_alive_n),
+            COL_TEXT,
+        ) + 4;
+        tx += self.text(self.font_reg, tx, 331, 8, "·", COL_OTHER) + 4;
+        let due_col = if s.tex_q_due > 400 {
+            COL_ORANGE
+        } else {
+            COL_JADE
+        };
+        tx += self.text(
+            self.font_bold,
+            tx,
+            331,
+            (tex_lim - tx).max(0),
+            &format!("{} due", count(s.tex_q_due)),
+            due_col,
+        ) + 4;
+        tx += self.text(self.font_reg, tx, 331, 8, "·", COL_OTHER) + 4;
+        self.text(
+            self.font_reg,
+            tx,
+            331,
+            (tex_lim - tx).max(0),
+            &format!("{} stg", fmt_bytes_short(s.tex_staging)),
             COL_DIM,
         );
 
-        // ── Keycap Footer ──
-        self.fill_rect(10, 243, right_lim, 244, COL_RULE);
+        // ── Hardware Lines & Two-Row Keycap Footer ──
+        self.fill_rect(x0, 343, right_lim, 344, COL_RULE);
+        self.text(self.font_bold, x0, 347, 22, "CPU", COL_ORANGE);
+        self.text(self.font_reg, x0 + 25, 347, cw - 25, s.cpu, COL_TEXT);
+        self.text(self.font_bold, x0, 358, 22, "GPU", COL_ORANGE);
+        self.text(self.font_reg, x0 + 25, 358, cw - 25, &s.adapter, COL_TEXT);
+
+        self.fill_rect(x0, 371, right_lim, 372, COL_RULE);
         self.footer_hints(
-            10,
-            246,
+            x0,
+            375,
+            right_lim,
+            &[("F3", "hide"), ("Shift+F3", "mode"), ("F3+R", "reset")],
+        );
+        self.footer_hints(
+            x0,
+            387,
             right_lim,
             &[
-                ("F3", "hide"),
-                ("Shift+F3", "mode"),
-                ("F1", "config"),
+                ("F1", "cfg"),
                 ("F3+Arrows", "corner"),
                 ("F3+ +/-/0", "size"),
-                ("F3+R", "reset"),
             ],
         );
     }
@@ -2699,9 +2714,9 @@ impl Panel {
                 None => (fps, fps, ms),
             };
 
-        let (working_bytes, private_bytes) = process_memory();
+        let (working_bytes, _) = process_memory();
         let [vram_budget, vram_used, _, shared_used] = host.video_memory().unwrap_or_default();
-        let (sys_total, sys_avail, commit_left, mem_load_pct) = system_ram();
+        let (sys_total, sys_avail, _, mem_load_pct) = system_ram();
         let tex_alive_n = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
@@ -2710,7 +2725,6 @@ impl Panel {
         let vram_tex = filled_tex.max(pool_bytes);
         let [vram_buf, vram_bvh] = crate::shadow::vram_breakdown();
         let tex_q_due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
-        let tex_q_wait = crate::draw::HEAP_TEXTURES_QUEUE[2].load(Ordering::Relaxed);
         let tex_staging = crate::texture::live_staging_bytes();
         let host_lists_alive = super::ALIVE[0].load(Ordering::Relaxed);
         let (um_ram, um_vram, um_inplace, um_refused) = crate::um::panel_counts();
@@ -2763,18 +2777,15 @@ impl Panel {
             vram_bvh,
             tex_alive_n,
             tex_q_due,
-            tex_q_wait,
             tex_staging,
             host_lists_alive,
             um_ram,
             um_vram,
             um_inplace,
             um_refused,
-            private_bytes,
             working_bytes,
             sys_total,
             sys_avail,
-            commit_left,
             mem_load_pct,
             bars_ms,
         });
@@ -2977,13 +2988,11 @@ mod tests {
             upscaler: if stress {
                 &Upscaler {
                     scale: 0.5,
-                    name: "FSR 4 Performance",
                     short: "FSR4 P",
                 }
             } else {
                 &Upscaler {
                     scale: 1.0,
-                    name: "Built in",
                     short: "Built in",
                 }
             },
@@ -3014,18 +3023,15 @@ mod tests {
             vram_bvh: g(if stress { 0.98 } else { 0.14 }),
             tex_alive_n: if stress { 1_284_551 } else { 55_128 },
             tex_q_due: if stress { 12_045 } else { 1 },
-            tex_q_wait: if stress { 99_231 } else { 22_713 },
             tex_staging: if stress { 2048 } else { 327 } << 20,
             host_lists_alive: if stress { 18_450 } else { 2961 },
             um_ram: g(if stress { 31.0 } else { 9.5 }),
             um_vram: g(if stress { 12.3 } else { 2.3 }),
             um_inplace: if stress { 148_211 } else { 21_914 },
             um_refused: if stress { 2390 } else { 37 },
-            private_bytes: g(if stress { 22.6 } else { 3.23 }),
             working_bytes: g(if stress { 24.1 } else { 3.29 }),
             sys_total: g(if stress { 62.7 } else { 30.4 }),
             sys_avail: g(if stress { 1.52 } else { 9.71 }),
-            commit_left: g(if stress { 3.4 } else { 16.9 }),
             mem_load_pct: if stress { 97 } else { 68 },
             bars_ms: bars,
         }
@@ -3065,7 +3071,6 @@ mod tests {
             render_size: [1706, 960],
             upscaler: &Upscaler {
                 scale: 2.0 / 3.0,
-                name: "FSR 4 Quality",
                 short: "FSR4 Q",
             },
             mode_tag: "xmem".to_owned(),
@@ -3086,18 +3091,15 @@ mod tests {
             vram_bvh: g(0.62),
             tex_alive_n: 42_810,
             tex_q_due: 0,
-            tex_q_wait: 128,
             tex_staging: 96 << 20,
             host_lists_alive: 1_824,
             um_ram: g(6.4),
             um_vram: g(4.2),
             um_inplace: 64_120,
             um_refused: 0,
-            private_bytes: g(8.42),
             working_bytes: g(9.18),
             sys_total: g(31.2),
             sys_avail: g(14.8),
-            commit_left: g(21.4),
             mem_load_pct: 53,
             bars_ms: bars,
         }
