@@ -59,7 +59,6 @@ from victory_launcher.core.readiness import (
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import (
-    UPDATE_CHECK_INTERVAL_SECS,
     UpdateState,
     UpdateStatus,
     should_recheck_updates_after_scope_change,
@@ -247,10 +246,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.detect_gamescope_async()
         self.trigger_update_check(silent_if_ok=True)
 
-        # Periodic automatic update check (every 10 min) + live scope poller.
-        self._timers.append(
-            GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL_SECS, self._on_periodic_update_tick)
-        )
+        # Live scope poller only (no periodic background update polling during gameplay).
         self._timers.append(
             GLib.timeout_add_seconds(SCOPE_POLL_INTERVAL_SECS, self._on_scope_poll_tick)
         )
@@ -915,11 +911,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._rebuild_hardware_plan()
         self.toast("Kept your current run.conf settings untouched.")
 
-    # --- Periodic, Post-Session & Startup Repository Update Checker ---
-
-    def _on_periodic_update_tick(self) -> bool:
-        self.trigger_update_check(silent_if_ok=True)
-        return GLib.SOURCE_CONTINUE
+    # --- Startup, Post-Session & On-Demand Repository Update Checker ---
 
     def trigger_update_check(self, *, silent_if_ok: bool = False) -> None:
         if self._repo is None:
