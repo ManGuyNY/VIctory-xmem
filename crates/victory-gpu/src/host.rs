@@ -2191,6 +2191,11 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         }
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
         let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+        if crate::hwrt::requested() {
+            sync_before |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+            access_before |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+        }
         if jb.before_draws {
             sync_before |= D3D12_BARRIER_SYNC_DRAW.0;
             access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
@@ -2211,6 +2216,11 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         let mut access_after = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
+        if crate::hwrt::requested() {
+            sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
+            access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+        }
         if jb.after_draws {
             access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0;
             // Only flush/invalidate CB/DB on dst when `before` actually wrote
