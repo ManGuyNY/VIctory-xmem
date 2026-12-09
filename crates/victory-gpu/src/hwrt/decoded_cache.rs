@@ -1,12 +1,14 @@
 //! Bounded ownership of decoded meshlet upload buffers. Recorded lists and
 //! retained build inputs own independent resource references; eviction only
 //! drops the cache's reference, using the existing fence retirement path.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) const BUDGET: u64 = 512 << 20;
+pub(super) const BUDGET: u64 = 256 << 20;
 const IDLE_MS: u64 = 30_000;
 const SWEEP_MS: u64 = 5_000;
+const RECENT_FREED_CAP: usize = 16;
 type Key = (u64, u32, bool);
 
 struct Entry<T> {
@@ -29,7 +31,7 @@ pub(super) struct Stats {
 }
 
 pub(super) struct DecodedCache<T> {
-    map: HashMap<Key, Entry<T>>,
+    map: BTreeMap<Key, Entry<T>>,
     budget: u64,
     bytes: u64,
     peak: u64,
@@ -41,15 +43,32 @@ pub(super) struct DecodedCache<T> {
     oversized: u64,
     last_sweep: u64,
     epoch: u64,
+    recent_freed: VecDeque<(u64, Vec<(u64, u64)>)>,
     stale: u64,
+}
+
+fn va_in_intervals(va: u64, intervals: &[(u64, u64)]) -> bool {
+    let i = intervals.partition_point(|&(_, hi)| hi <= va);
+    intervals.get(i).is_some_and(|&(lo, hi)| lo <= va && va < hi)
+}
+
+fn key_bounds(lo: u64, hi: u64) -> (Bound<Key>, Bound<Key>) {
+    let start = Bound::Included((lo, 0, false));
+    let end = if hi == u64::MAX {
+        Bound::Included((u64::MAX, u32::MAX, true))
+    } else {
+        Bound::Excluded((hi, 0, false))
+    };
+    (start, end)
 }
 
 impl<T> DecodedCache<T> {
     pub(super) fn new(budget: u64) -> Self {
         Self {
-            map: HashMap::new(), budget, bytes: 0, peak: 0,
+            map: BTreeMap::new(), budget, bytes: 0, peak: 0,
             hits: AtomicU64::new(0), misses: AtomicU64::new(0),
-            evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0, epoch: 0, stale: 0,
+            evicted: 0, expired: 0, freed: 0, oversized: 0, last_sweep: 0, epoch: 0,
+            recent_freed: VecDeque::new(), stale: 0,
         }
     }
 
@@ -81,9 +100,17 @@ impl<T> DecodedCache<T> {
     pub(super) fn insert(&mut self, epoch: u64, key: Key, value: T, charge: u64, now: u64) -> Vec<T> {
         let mut dropped = Vec::new();
         if epoch != self.epoch {
-            self.stale += 1;
-            dropped.push(value);
-            return dropped;
+            let overflowed = self.epoch.wrapping_sub(epoch) > self.recent_freed.len() as u64;
+            let hit = overflowed
+                || self
+                    .recent_freed
+                    .iter()
+                    .any(|(ep, intervals)| *ep > epoch && va_in_intervals(key.0, intervals));
+            if hit {
+                self.stale += 1;
+                dropped.push(value);
+                return dropped;
+            }
         }
         // A concurrent successful admission already owns this key.
         if self.map.contains_key(&key) {
@@ -114,12 +141,60 @@ impl<T> DecodedCache<T> {
         dropped
     }
 
+    pub(super) fn has_any_in_ranges(&self, intervals: &[(u64, u64)]) -> bool {
+        intervals.iter().any(|&(lo, hi)| lo < hi && self.map.range(key_bounds(lo, hi)).next().is_some())
+    }
+
+    #[allow(dead_code)]
     pub(super) fn forget(&mut self, lo: u64, hi: u64) -> Vec<T> {
+        if lo >= hi {
+            return Vec::new();
+        }
+        self.forget_ranges(&[(lo, hi)])
+    }
+
+    pub(super) fn forget_ranges(&mut self, intervals: &[(u64, u64)]) -> Vec<T> {
+        let mut keys = Vec::new();
+        for &(lo, hi) in intervals {
+            if lo < hi {
+                keys.extend(self.map.range(key_bounds(lo, hi)).map(|(&k, _)| k));
+            }
+        }
+        if keys.is_empty() {
+            return Vec::new();
+        }
         self.epoch = self.epoch.wrapping_add(1);
-        let keys: Vec<_> = self.map.keys().filter(|&&(va, _, _)| lo <= va && va < hi).copied().collect();
+        if self.recent_freed.len() >= RECENT_FREED_CAP {
+            self.recent_freed.pop_front();
+        }
+        self.recent_freed.push_back((self.epoch, intervals.to_vec()));
         let mut dropped = Vec::new();
         for key in keys {
-            if self.remove(&key, &mut dropped) { self.freed += 1; }
+            if self.remove(&key, &mut dropped) {
+                self.freed += 1;
+            }
+        }
+        dropped
+    }
+
+    pub(super) fn trim_to(&mut self, target_bytes: u64) -> Vec<T> {
+        if self.bytes <= target_bytes {
+            return Vec::new();
+        }
+        let mut candidates: Vec<_> = self
+            .map
+            .iter()
+            .map(|(key, entry)| (entry.used.load(Ordering::Relaxed), *key))
+            .collect();
+        candidates.sort_unstable();
+        let mut dropped = Vec::new();
+        for (_, key) in candidates {
+            if self.bytes <= target_bytes {
+                break;
+            }
+            if self.remove(&key, &mut dropped) {
+                self.evicted += 1;
+            }
         }
         dropped
     }
@@ -207,5 +282,29 @@ mod tests {
         assert_eq!(c.insert(c.epoch(), (20,3,false), 15, 257, 4), vec![15]);
         assert_eq!(c.stats().oversized, 1);
         assert_eq!(c.stats().bytes,64);
+    }
+
+    #[test]
+    fn forget_ranges_and_trim_to_evict_matching_entries_without_false_stale() {
+        let mut c = DecodedCache::new(512);
+        let base_epoch = c.epoch();
+        c.insert(base_epoch, (0x1000, 3, false), 1, 64, 10);
+        c.insert(base_epoch, (0x2000, 3, false), 2, 64, 20);
+        c.insert(base_epoch, (0x5000, 3, false), 3, 64, 30);
+        assert!(!c.has_any_in_ranges(&[(0x3000, 0x4000)]));
+        assert!(c.has_any_in_ranges(&[(0x1000, 0x1800), (0x4000, 0x6000)]));
+        let dropped = c.forget_ranges(&[(0x1000, 0x1800), (0x4800, 0x5800)]);
+        assert_eq!(dropped, vec![1, 3]);
+        assert_eq!(c.stats().freed, 2);
+        // An in-flight insert for an unrelated VA survives the epoch bump,
+        // while an in-flight insert for a freed VA is rejected as stale.
+        assert!(c.insert(base_epoch, (0x3000, 3, false), 4, 64, 40).is_empty());
+        assert_eq!(c.insert(base_epoch, (0x1000, 3, false), 5, 64, 41), vec![5]);
+        assert_eq!(c.stats().stale, 1);
+        // trim_to evicts oldest entry (0x2000) and retains newer (0x3000).
+        let trimmed = c.trim_to(64);
+        assert_eq!(trimmed, vec![2]);
+        assert_eq!(c.stats().bytes, 64);
+        assert_eq!(c.get(&(0x3000, 3, false), 50), Some(&4));
     }
 }

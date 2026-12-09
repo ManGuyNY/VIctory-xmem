@@ -4812,9 +4812,11 @@ impl State {
             // under the line.
             let mut _pin = None;
             if !room {
-                let mut has_its_texture = heap
-                    .handle(index)
-                    .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let mut has_its_texture = heap.handle(index).is_some_and(|handle| {
+                    host.texture_slot_made_from(index, handle)
+                        && crate::descriptor::view(handle)
+                            .is_some_and(crate::resource::view_has_host_copy)
+                });
                 if !has_its_texture && crate::residency::admit_texture_pass() {
                     _pin = heap
                         .handle(index)
