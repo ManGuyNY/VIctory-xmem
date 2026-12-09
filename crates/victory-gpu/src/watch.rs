@@ -3628,6 +3628,7 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
         return;
     }
     crate::texback::remapped_batch(ranges);
+    crate::hwrt::title_memory_freed_batch(ranges);
     for &(at, len) in ranges {
         if len != 0 {
             forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

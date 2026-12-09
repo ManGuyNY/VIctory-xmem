@@ -76,7 +76,7 @@
 // (`victory-hle`'s `xboxbvh` tap calls them with the arguments it forwarded).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -1205,12 +1205,21 @@ struct LeasePool<T> {
     /// Whether spare pieces go for lying, and the oldest first past the
     /// bound.
     aged: bool,
+    /// Maximum spare bytes kept before evicting the oldest entries.
+    spare_cap: u64,
 }
 
 impl<T> LeasePool<T> {
     /// A pool whose spare pieces go as `aged` says (see the type).
+    #[allow(dead_code)]
     const fn aging(aged: bool) -> Self {
-        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4], aged }
+        Self::aging_with_cap(aged, LEASE_SPARE)
+    }
+
+    /// A pool with a custom spare byte cap (e.g. smaller cap for ReBAR upload
+    /// remap tables).
+    const fn aging_with_cap(aged: bool, spare_cap: u64) -> Self {
+        Self { free: Vec::new(), free_bytes: 0, low: LowWater::new(), gone: [0; 4], aged, spare_cap }
     }
 
     /// The size of the piece that holds `bytes`.
@@ -1233,7 +1242,7 @@ impl<T> LeasePool<T> {
     /// pieces to let go: those [`LeasePool::trim`] takes out, or, in a pool
     /// that does not age, `piece` itself when the spare is at its most.
     fn give(&mut self, bucket: u64, piece: T, now: u64) -> Vec<T> {
-        if !self.aged && self.free_bytes + bucket > LEASE_SPARE {
+        if !self.aged && self.free_bytes + bucket > self.spare_cap {
             return vec![piece];
         }
         self.free_bytes += bucket;
@@ -1242,7 +1251,7 @@ impl<T> LeasePool<T> {
     }
 
     /// Takes out the spare pieces that have lain [`LEASE_IDLE_MS`] at `now`,
-    /// then, while there are more than [`LEASE_SPARE`] bytes of them, the
+    /// then, while there are more than `self.spare_cap` bytes of them, the
     /// one given back the longest ago. Nothing in a pool that does not age.
     fn trim(&mut self, now: u64) -> Vec<T> {
         if !self.aged {
@@ -1262,7 +1271,7 @@ impl<T> LeasePool<T> {
                 i += 1;
             }
         }
-        while self.free_bytes > LEASE_SPARE {
+        while self.free_bytes > self.spare_cap {
             let Some((i, _)) = self.free.iter().enumerate().min_by_key(|(_, (_, _, at))| *at) else { break };
             let (b, piece, _) = self.free.swap_remove(i);
             self.free_bytes -= b;
@@ -4730,7 +4739,7 @@ fn copy_need(src: &HostAs) -> u64 {
 /// there before (`Some(kind)` or `Some(None)`).
 #[allow(clippy::too_many_arguments)]
 fn tap_take(
-    registry: &RwLock<HashMap<u64, TapEntry>>,
+    registry: &RwLock<BTreeMap<u64, TapEntry>>,
     va: u64,
     kind: AsKind,
     need: u64,
@@ -4974,6 +4983,35 @@ impl<T: Clone> Ledger<T> {
             && self.try_bounded_disjoint_frees(n)
         {
             return;
+        }
+        if n > 1 && !self.map.is_empty() {
+            let mut sorted: Vec<(u64, u64, usize)> = self.frees[..n]
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &(_, lo, hi))| (lo < hi).then_some((lo, hi, idx)))
+                .collect();
+            if sorted.is_empty() {
+                self.frees.drain(..n);
+                return;
+            }
+            sorted.sort_unstable_by_key(|&(lo, hi, _)| (lo, hi));
+            if sorted.windows(2).all(|w| w[0].1 <= w[1].0) {
+                let mut hit_blas = vec![false; n];
+                self.map.retain(|&va, p| {
+                    let at = sorted.partition_point(|&(lo, ..)| lo <= va);
+                    if at != 0 && va < sorted[at - 1].1 {
+                        if p.blas {
+                            hit_blas[sorted[at - 1].2] = true;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.version += hit_blas.into_iter().filter(|&h| h).count() as u64;
+                self.frees.drain(..n);
+                return;
+            }
         }
         for (_, lo, hi) in self.frees.drain(..n) {
             let width = hi.saturating_sub(lo);
@@ -6001,8 +6039,9 @@ struct HwRtManager {
     /// mapping.
     tables: Mutex<LeasePool<(ID3D12Resource, u64, usize)>>,
     /// The tap's map: console address to host structure, as the title's
-    /// calls come ([`TapEntry`]).
-    registry: RwLock<HashMap<u64, TapEntry>>,
+    /// calls come ([`TapEntry`]). Ordered by console VA so range unmaps and
+    /// `drop_built_over` are O(log N + hits) instead of scanning all BLASes.
+    registry: RwLock<BTreeMap<u64, TapEntry>>,
     /// The card's map ([`Ledger`]), changed by the lists' steps only.
     ledger: Mutex<Ledger<Arc<HostAs>>>,
     blas_table: Mutex<CachedBlasTable>,
@@ -6014,7 +6053,7 @@ struct HwRtManager {
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
     /// as a loss).
-    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<BTreeMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// The armed compaction of each console address ([`Ticket`]: a
     /// `COMPACT` copy's or a rehydrate's), decided at the next card point
@@ -6205,7 +6244,10 @@ pub(crate) fn report_line(frames: f64) {
     };
     let (cache_stats, expired) = {
         let mut cache = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        let expired = cache.trim_idle(now_ms());
+        let mut expired = cache.trim_idle(now_ms());
+        if crate::host::card_over_budget_lately() || crate::host::shared_memory_pressed() {
+            expired.extend(cache.trim_to(decoded_cache::BUDGET / 2));
+        }
         (cache.stats(), expired)
     };
     drop(expired);
@@ -7162,19 +7204,19 @@ impl HwRtManager {
             clamp_ib_pso,
             copy_vb_pso,
             empty_geometry,
-            leases: Mutex::new(LeasePool::aging(demote_on())),
-            kept_leases: Mutex::new(LeasePool::aging(demote_on())),
+            leases: Mutex::new(LeasePool::aging_with_cap(true, LEASE_SPARE)),
+            kept_leases: Mutex::new(LeasePool::aging_with_cap(true, 128 << 20)),
             empty_tlas,
             one_off: Mutex::new(one_off),
             tlas_floor,
             remap_sig,
             zero_table,
-            tables: Mutex::new(LeasePool::aging(demote_on())),
-            registry: RwLock::new(HashMap::new()),
+            tables: Mutex::new(LeasePool::aging_with_cap(true, 32 << 20)),
+            registry: RwLock::new(BTreeMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
             decoded_ibs: RwLock::new(DecodedCache::new(decoded_cache::BUDGET)),
-            validated_ibs: RwLock::new(HashMap::new()),
+            validated_ibs: RwLock::new(BTreeMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             heads: Mutex::new(Vec::new()),
@@ -7629,7 +7671,12 @@ impl HwRtManager {
             };
             count(2, 1);
             let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
-            let inside = inside_build(map.keys().copied(), b.dest_va, size);
+            let end = b.dest_va.saturating_add(size);
+            let inside: Vec<u64> = if end > b.dest_va.saturating_add(1) {
+                map.range(b.dest_va.saturating_add(1)..end).map(|(&va, _)| va).collect()
+            } else {
+                Vec::new()
+            };
             if inside.is_empty() {
                 continue;
             }
@@ -7980,7 +8027,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut BTreeMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -8047,7 +8094,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut BTreeMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
     ) -> Option<u64> {
@@ -8184,7 +8231,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &HashMap<u64, Arc<Ticket>>,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut BTreeMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -8256,7 +8303,7 @@ impl HwRtManager {
     fn move_one(
         &self,
         l: &ID3D12GraphicsCommandList4,
-        registry: &mut HashMap<u64, TapEntry>,
+        registry: &mut BTreeMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
         now: u64,
@@ -10825,6 +10872,48 @@ pub(crate) fn tlas_for_descriptor(
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone(), None))
 }
 
+/// Coalesces `intervals` (`(lo, hi)` with `lo < hi`) in-place into sorted,
+/// disjoint ranges.
+fn coalesce_u64_intervals(intervals: &mut Vec<(u64, u64)>) {
+    if intervals.len() <= 1 {
+        return;
+    }
+    intervals.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (lo, hi) = intervals[read];
+        if lo <= intervals[write].1 {
+            intervals[write].1 = intervals[write].1.max(hi);
+        } else {
+            write += 1;
+            intervals[write] = (lo, hi);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+fn merge_freed_intervals(ranges: &[(usize, usize)]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = ranges
+        .iter()
+        .filter_map(|&(at, len)| {
+            if len == 0 {
+                return None;
+            }
+            let lo = at as u64;
+            let hi = lo.saturating_add(len as u64);
+            (lo < hi).then_some((lo, hi))
+        })
+        .collect();
+    coalesce_u64_intervals(&mut out);
+    out
+}
+
+#[cfg(test)]
+fn in_intervals(va: u64, intervals: &[(u64, u64)]) -> bool {
+    let i = intervals.partition_point(|&(_, hi)| hi <= va);
+    intervals.get(i).is_some_and(|&(lo, hi)| lo <= va && va < hi)
+}
+
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
 /// there go (the title's own went with the memory): from the tap's map at
 /// once, from the ledger between the tapped calls this came between
@@ -10833,49 +10922,123 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
+    title_memory_freed_batch(&[(at, len)]);
+}
+
+/// Batched [`title_memory_freed`] for `watch::title_memory_unmapping_batch`:
+/// checks `BTreeMap` ranges under shared read locks first so unrelated texture
+/// unmaps never take HWRT write locks or enqueue empty `Ledger::frees`, and
+/// frees all matching BLAS/TLAS/decoded-IB entries in one lock acquisition.
+pub(crate) fn title_memory_freed_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !requested() {
+        return;
+    }
+    let intervals = merge_freed_intervals(ranges);
+    if intervals.is_empty() {
+        return;
+    }
     // lean-builder decisions happen before the HWRT tap
-    crate::builder_lean::title_memory_freed(lo, hi);
+    crate::builder_lean::title_memory_freed_batch(&intervals);
     let Some(mgr) = manager() else { return };
-    let inside = |va: u64| lo <= va && va < hi;
-    // (Diagnostics: the TLAS addresses among those dropped.)
-    let mut tlases = Vec::new();
-    let removed = {
-        let mut map = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
-        // (Its place among the tapped calls, taken under the lock that
-        // orders it with their host structures.)
-        let seq = next_seq();
-        let before = map.len();
-        map.retain(|&va, e| {
-            let keep = !inside(va);
-            if !keep && e.host.kind == AsKind::Tlas {
-                tlases.push(va);
-            }
-            keep
-        });
-        // (`VICTORY_HW_RT_NAMED`: its book of the title's bytes follows the
-        // map, here where the map is held.)
-        if named_on() {
-            named_book().forget(lo, hi);
-        }
-        mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, lo, hi);
-        if reuse_on() {
-            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
-        }
-        before - map.len()
+
+    let hit_registry = {
+        let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
+        intervals.iter().any(|&(lo, hi)| map.range(lo..hi).next().is_some())
     };
+    let mut tlases = Vec::new();
+    let mut removed = 0usize;
+    if hit_registry {
+        let mut map = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
+        let seq = next_seq();
+        let mut hit_intervals: Vec<(u64, u64)> = Vec::new();
+        let mut gone_vas: Vec<u64> = Vec::new();
+        for &(lo, hi) in &intervals {
+            let before = gone_vas.len();
+            gone_vas.extend(map.range(lo..hi).map(|(&va, _)| va));
+            if gone_vas.len() > before {
+                hit_intervals.push((lo, hi));
+            }
+        }
+        for va in gone_vas {
+            if let Some(e) = map.remove(&va) {
+                removed += 1;
+                if e.host.kind == AsKind::Tlas {
+                    tlases.push(va);
+                }
+            }
+        }
+        if !hit_intervals.is_empty() {
+            if named_on() {
+                let mut book = named_book();
+                for &(lo, hi) in &hit_intervals {
+                    book.forget(lo, hi);
+                }
+            }
+            {
+                let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
+                for &(lo, hi) in &hit_intervals {
+                    ledger.free(seq, lo, hi);
+                }
+            }
+            if reuse_on() {
+                let mut reuse = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
+                for &(lo, hi) in &hit_intervals {
+                    reuse.forget(lo, hi);
+                }
+            }
+        }
+    } else if named_on() || reuse_on() {
+        if named_on() {
+            let mut book = named_book();
+            for &(lo, hi) in &intervals {
+                book.forget(lo, hi);
+            }
+        }
+    }
     for va in tlases {
         if TLAS_FREED.first(va) {
             tracing::info!(
                 console = format_args!("{va:#x}"),
-                freed = format_args!("{lo:#x}..{hi:#x}"),
                 "hwrt: a host TLAS dropped with title memory"
             );
         }
     }
-    let evicted = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
-    drop(evicted);
-    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
+    let hit_decoded = mgr
+        .decoded_ibs
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_any_in_ranges(&intervals);
+    if hit_decoded {
+        let evicted = mgr
+            .decoded_ibs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget_ranges(&intervals);
+        drop(evicted);
+    }
+    let ib_bounds = |lo: u64, hi: u64| {
+        let start = std::ops::Bound::Included((lo, 0u32, i32::MIN));
+        let end = if hi == u64::MAX {
+            std::ops::Bound::Included((u64::MAX, u32::MAX, i32::MAX))
+        } else {
+            std::ops::Bound::Excluded((hi, 0u32, i32::MIN))
+        };
+        (start, end)
+    };
+    let hit_validated = {
+        let vib = mgr.validated_ibs.read().unwrap_or_else(|e| e.into_inner());
+        intervals.iter().any(|&(lo, hi)| vib.range(ib_bounds(lo, hi)).next().is_some())
+    };
+    if hit_validated {
+        let mut vib = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        for &(lo, hi) in &intervals {
+            gone.extend(vib.range(ib_bounds(lo, hi)).map(|(&k, _)| k));
+        }
+        for k in gone {
+            vib.remove(&k);
+        }
+    }
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
@@ -11033,7 +11196,6 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use victory_shader::emit::RayQueries;
 
     #[test]
@@ -12217,7 +12379,7 @@ mod tests {
 
     /// The tap's BLAS identity at `va` for a write of `need` bytes.
     fn take_blas(
-        registry: &RwLock<HashMap<u64, TapEntry>>,
+        registry: &RwLock<BTreeMap<u64, TapEntry>>,
         va: u64,
         need: u64,
         avoid: Option<&Arc<HostAs>>,
@@ -12233,7 +12395,7 @@ mod tests {
     fn a_copy_out_of_a_slot_is_sized_from_what_was_built_there() {
         const SLOT: u64 = 0x10_0000;
         const FINAL: u64 = 0x20_0000;
-        let registry = RwLock::new(HashMap::new());
+        let registry = RwLock::new(BTreeMap::new());
         let large = take_blas(&registry, SLOT, 1 << 20, None);
         let small = take_blas(&registry, SLOT, 64 << 10, None);
         assert!(!Arc::ptr_eq(&large, &small), "an identity holds writes of one content size");
@@ -12259,7 +12421,7 @@ mod tests {
     /// planned before it is made, at the most they may need.
     #[test]
     fn a_blas_buffer_is_made_at_the_real_size_unless_a_reader_comes_first() {
-        let registry = RwLock::new(HashMap::new());
+        let registry = RwLock::new(BTreeMap::new());
         let blas = take_blas(&registry, 0x1000, 1 << 20, None);
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (600 << 10, Sizing::Real));
         assert_eq!(blas.sizing(Want::Read), (1 << 20, Sizing::Bound));
@@ -12497,8 +12659,8 @@ mod tests {
         ledger.apply(3, &[built(VA, 5, 500, FLAG_ALLOW_COMPACT)]);
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
 
-        let registry = RwLock::new(HashMap::new());
-        let last = |r: &RwLock<HashMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
+        let registry = RwLock::new(BTreeMap::new());
+        let last = |r: &RwLock<BTreeMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(7), &make).expect("taken");
         assert_eq!(last(&registry), 7);
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(9), &make).expect("the same one");
@@ -14945,5 +15107,30 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         for (r, &sz) in sizes.iter().enumerate() {
             assert!(sz > 0, "round {r}: BLAS compacted size must be > 0");
         }
+    }
+
+    #[test]
+    fn merge_freed_intervals_coalesces_and_matches_batch_unmaps() {
+        let intervals = merge_freed_intervals(&[
+            (0x4000, 0x1000),
+            (0x2000, 0x1000),
+            (0x3000, 0x1000),
+            (0x9000, 0),
+            (0x2800, 0x1000),
+            (0x8000, 0x1000),
+        ]);
+        assert_eq!(intervals, vec![(0x2000, 0x5000), (0x8000, 0x9000)]);
+        assert!(!in_intervals(0x1fff, &intervals));
+        assert!(in_intervals(0x2000, &intervals));
+        assert!(in_intervals(0x4fff, &intervals));
+        assert!(!in_intervals(0x5000, &intervals));
+        assert!(in_intervals(0x8800, &intervals));
+        assert!(!in_intervals(0x9000, &intervals));
+
+        let mut pool: LeasePool<u32> = LeasePool::aging_with_cap(true, 16 << 20);
+        assert!(pool.give(8 << 20, 1, 10).is_empty());
+        assert!(pool.give(8 << 20, 2, 20).is_empty());
+        assert_eq!(pool.give(8 << 20, 3, 30), vec![1]);
+        assert_eq!(pool.free_bytes, 16 << 20);
     }
 }

@@ -190,11 +190,28 @@ static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static FREED_REAL: AtomicU64 = AtomicU64::new(0);
 
 /// The title frees memory before any subsequent builder decision can use it.
+#[allow(dead_code)]
 pub(crate) fn title_memory_freed(lo: u64, hi: u64) {
     if !on() || lo >= hi { return; }
     let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(lean) = lean.as_mut() {
         FREED_REAL.fetch_add(lean.forget(lo, hi) as u64, Ordering::Relaxed);
+    }
+}
+
+/// Batched [`title_memory_freed`] acquiring `LEAN` once for all intervals.
+pub(crate) fn title_memory_freed_batch(intervals: &[(u64, u64)]) {
+    if !on() || intervals.is_empty() { return; }
+    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(lean) = lean.as_mut() else { return };
+    let mut total = 0u64;
+    for &(lo, hi) in intervals {
+        if lo < hi {
+            total += lean.forget(lo, hi) as u64;
+        }
+    }
+    if total != 0 {
+        FREED_REAL.fetch_add(total, Ordering::Relaxed);
     }
 }
 
