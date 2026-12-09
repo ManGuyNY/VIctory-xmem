@@ -3,7 +3,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -440,7 +440,19 @@ pub(crate) fn read_canon_desc_locked(cslot: u32, null_desc: [u32; 8]) -> [u32; 8
     read_canon_desc(cslot, null_desc)
 }
 
-static PROPAGATE_LOCK: Mutex<()> = Mutex::new(());
+/// Serializes `propagate_dirty_tsharps` (exclusive write guard) against all
+/// `heap_copy` `T#` mirror writers (`process_runs`, `heap_copy` initial fill,
+/// and `told`, each taking a shared read guard per 64-slot chunk).
+///
+/// Closes three GPUVM UAF races on `heap_copy + TSHARP_DELTA`:
+/// - `process_runs` cannot overwrite `tdst[hslot]` with a pre-update `tbuf[k]`
+///   snapshot after `propagate_dirty_tsharps` cleared `TSHARP_DIRTY_CSLOTS[cslot]`.
+/// - `propagate_dirty_tsharps` cannot clobber a slot reassigned from `cslot_A`
+///   to `cslot_B` by a concurrent `told_at_words` + `process_runs`.
+/// - `record_tsharp_hint` (`hints[cur]` store / `OVERFLOW` transition) and
+///   `mark_heap_copy_has_tex` are completely published before
+///   `propagate_dirty_tsharps` observes `hint_len` or drains dirty bits.
+static TSHARP_SYNC: RwLock<()> = RwLock::new(());
 
 /// Propagates any canonical `T#` descriptors updated via `on_canon_descriptor_write`
 /// (texture upload flips, `refresh_texture`, `rest`, `unmake`, `stand_in`) into
@@ -453,7 +465,7 @@ static PROPAGATE_LOCK: Mutex<()> = Mutex::new(());
 /// changed): scans only active 64-slot blocks marked in `HEAP_COPY_HAS_TEX`
 /// across worker threads.
 fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
-    let _lock = PROPAGATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = TSHARP_SYNC.write().unwrap_or_else(|e| e.into_inner());
     if !TSHARP_ANY_DIRTY.swap(false, AcqRel) {
         return;
     }
@@ -1159,7 +1171,13 @@ impl Canon {
                 if let Some(view) = crate::descriptor::view_of(key as u32, (key >> 32) as u32) {
                     self.host.rest(slot);
                     STATS[RESTED].fetch_add(1, Relaxed);
-                    if self.refs[slot as usize].load(Acquire) != 0 || aged(slot) < rest {
+                    // Dekker pair with `Canon::hold` (`fetch_add(SeqCst)`) +
+                    // `quick_key` (`Acquire`): `rest` already cleared `quick[slot]`
+                    // with `Release`, so a `SeqCst` fence + `SeqCst` load here
+                    // guarantees any binder that skipped `mirror` after seeing
+                    // the old `quick` key is observed and re-mirrored below.
+                    std::sync::atomic::fence(SeqCst);
+                    if self.refs[slot as usize].load(SeqCst) != 0 || aged(slot) < rest {
                         self.host.mirror(
                             slot,
                             self.handle(slot),
@@ -1367,6 +1385,8 @@ pub(crate) fn reached(handle: u64) -> bool {
 
 pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
     if let Some(cell) = heap.named.get(index as usize) {
+        let _tsharp = victory_shader::emit::records_tsharp()
+            .then(|| TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner()));
         let (moved, stood) = told_at(canon(), cell, handle);
         if moved != 0 {
             STATS[MOVED].fetch_add(moved, Relaxed);
@@ -1540,6 +1560,12 @@ fn process_runs(
                     let batch = (end - pos).min(CHUNK as u32) as usize;
                     let off = pos as usize * 32;
                     let bytes = batch * 32;
+                    // Hold `TSHARP_SYNC` shared across each 64-slot chunk so
+                    // `propagate_dirty_tsharps` (exclusive write lock) cannot
+                    // clear dirty bits between `read_canon_desc` and `write_slot_32`
+                    // or clobber a slot reassigned by `told_at_words`.
+                    let _tsharp_guard =
+                        tsharp.then(|| TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner()));
                     // 1. Copy title slots into L1-resident stack buffer (single read of title RAM).
                     // SAFETY: title heap holds `count` 32-byte slots; `buf_ptr` holds `CHUNK`.
                     unsafe { copy_slots((start as usize) + off, buf_ptr as usize, bytes) };
@@ -2392,6 +2418,8 @@ fn heap_copy(c: &Canon, start: u64, count: u32, cells: &[AtomicU32]) -> Option<u
         let batch = (count - pos).min(CHUNK as u32) as usize;
         let off = pos as usize * 32;
         let chunk_bytes = batch * 32;
+        let _tsharp_guard =
+            tsharp.then(|| TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: title heap and `heap_copy` both hold `count` 32-byte records.
         unsafe { copy_slots(start as usize + off, buf.as_mut_ptr() as usize, chunk_bytes) };
         for k in 0..batch {
@@ -3348,5 +3376,114 @@ mod tests {
         list.reset();
         // `before_send` flushes dirty `T#`s cleanly even with no active heap copy.
         before_send();
+    }
+
+    #[test]
+    fn tsharp_mirror_never_strands_retired_descriptor_under_concurrent_propagation() {
+        // Exercises the exact Bug 1A/1B/1C concurrency window between `process_runs`
+        // (shared `TSHARP_SYNC` read guard), `on_canon_descriptor_write` (lock-free
+        // canonical texture replacement / eviction), and `propagate_dirty_tsharps`
+        // (exclusive `TSHARP_SYNC` write guard).
+        const BASE_CSLOT: u32 = SLOTS - 64;
+        const SLOTS_N: usize = 16;
+        const ROUNDS: u32 = 2_000;
+
+        // Back a synthetic `heap_copy + TSHARP_DELTA` buffer so `propagate_dirty_tsharps`
+        // writes into `tdst = backing_ptr` via `at = backing_ptr - TSHARP_DELTA * 32`.
+        let mut backing = vec![[0u32; 8]; SLOTS_N];
+        let tdst_base = backing.as_mut_ptr() as usize;
+        let tdelta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+        let at = tdst_base.wrapping_sub(tdelta);
+        let cells: Vec<AtomicU32> = (0..SLOTS_N).map(|_| AtomicU32::new(0)).collect();
+        let null_tsharp = [0xFFFF_0000u32; 8];
+        let done = AtomicBool::new(false);
+
+        // Seed canonical descriptors `BASE_CSLOT .. BASE_CSLOT + 8` and ensure
+        // `on_canon_descriptor_write` marks them dirty (note `READY == 0` in unit
+        // test or we directly mark them dirty when `refs == 0`).
+        for i in 0..8u32 {
+            let cslot = BASE_CSLOT + i;
+            reset_tsharp_hints(cslot);
+            on_canon_descriptor_write(cslot, [cslot, 1, 0, 0, 0, 0, 0, 0]);
+        }
+
+        std::thread::scope(|s| {
+            // Thread 1: simulates `process_runs` workers binding `cells[h]` to
+            // `cslot`, recording hints (including >6 overflow on `BASE_CSLOT`),
+            // snapshotting `tbuf`, yielding, and flushing `tbuf` to `tdst[h]`.
+            let cells_ref = &cells;
+            let done_ref = &done;
+            let writer = s.spawn(move || {
+                for r in 0..ROUNDS {
+                    let _guard = TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner());
+                    let mut tbuf = [[0u32; 8]; SLOTS_N];
+                    for h in 0..SLOTS_N {
+                        // First 8 slots alternate onto `BASE_CSLOT` (triggering
+                        // `TSHARP_HINTS_OVERFLOW`), second 8 rotate across
+                        // `BASE_CSLOT + 1 .. BASE_CSLOT + 7` (inline hints +
+                        // Bug 1B slot reassignment `cslot_A -> cslot_B`).
+                        let cslot = if h < 8 {
+                            if (r + h as u32) & 1 == 0 {
+                                BASE_CSLOT
+                            } else {
+                                BASE_CSLOT + 1 + (h as u32 % 7)
+                            }
+                        } else {
+                            BASE_CSLOT + ((r + h as u32) % 8)
+                        };
+                        cells_ref[h].store(cslot, Release);
+                        record_tsharp_hint(cslot, h as u32);
+                        mark_heap_copy_has_tex(h);
+                        tbuf[h] = read_canon_desc(cslot, null_tsharp);
+                    }
+                    // Yield between snapshot and `tdst` write (the Bug 1A window).
+                    if r & 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    for h in 0..SLOTS_N {
+                        unsafe { write_slot_32(tdst_base + h * 32, &tbuf[h]) };
+                    }
+                }
+                done_ref.store(true, Release);
+            });
+
+            // Thread 2: simulates `on_canon_descriptor_write` (evicting / replacing
+            // textures on `BASE_CSLOT..BASE_CSLOT+8`) + `before_send` calling
+            // `propagate_dirty_tsharps`.
+            let mut ver = 2u32;
+            while !done.load(Acquire) {
+                let cslot = BASE_CSLOT + (ver % 8);
+                let live = [cslot, ver, 0xAAAA_5555, 0, 0, 0, 0, 0];
+                on_canon_descriptor_write(cslot, live);
+                // Force dirty bit in case `READY != 0` with `refs == 0` in this test binary.
+                let w = (cslot >> 6) as usize;
+                TSHARP_DIRTY_CSLOTS[w].fetch_or(1u64 << (cslot & 63), AcqRel);
+                TSHARP_DIRTY_L1[w >> 6].fetch_or(1u64 << (w & 63), AcqRel);
+                TSHARP_ANY_DIRTY.store(true, Release);
+                propagate_dirty_tsharps(at, SLOTS_N as u32, &cells);
+                ver = ver.wrapping_add(1);
+            }
+            writer.join().unwrap();
+        });
+
+        // Final `before_send` drain WITHOUT re-dirtying any slot: if any
+        // concurrent `process_runs` chunk clobbered `tdst[h]` after its dirty
+        // bit was cleared (Bug 1A), or `propagate_dirty_tsharps` clobbered a
+        // reassigned slot (Bug 1B), or a hint/overflow was lost (Bug 1C),
+        // `backing[h]` will remain stuck on the retired descriptor and fail!
+        propagate_dirty_tsharps(at, SLOTS_N as u32, &cells);
+
+        for h in 0..SLOTS_N {
+            let cslot = cells[h].load(Acquire);
+            let expected = read_canon_desc(cslot, null_tsharp);
+            assert_eq!(
+                backing[h], expected,
+                "hslot {h} (cslot {cslot}) stranded a stale/retired T# descriptor"
+            );
+        }
+        // Clean up global hints for synthetic test slots.
+        for i in 0..8u32 {
+            reset_tsharp_hints(BASE_CSLOT + i);
+        }
     }
 }
