@@ -27,7 +27,7 @@ By default, Victory maps keyboard keys, mouse buttons, and scroll wheel directly
 - `VICTORY_MAP_DRAG_INVERT=1`, `VICTORY_MAP_WHEEL_INVERT=1`: invert map drag pan or scroll zoom.
 - `VICTORY_VEHICLE_AUTO_CENTER=auto|off|on`: vehicle camera auto-center mode (default `auto`; `F8` cycles live).
 - `VICTORY_LMB_MELEE=1`: on foot while unarmed, LMB also presses `X` (melee punch). Off by default.
-- `VICTORY_PROMPTS=xbox|keyboard|playstation|auto`: redraws on-screen button prompts (`xbox` default; `keyboard` / `kbm` draws keycaps for the active layout while keeping right-stick icons for mouse look; `playstation` / `ps5` draws PlayStation symbols; `auto` picks PlayStation when DualSense/DualShock is enabled, Xbox when an XInput pad is connected, or keyboard otherwise).
+- `VICTORY_PROMPTS=auto|xbox|keyboard|playstation`: redraws on-screen button prompts (`auto` default: PlayStation when a DualSense/DualShock 4 is connected or `VICTORY_DUALSENSE=1`/`VICTORY_DUALSHOCK=1` is set, Xbox when an XInput or generic HID controller is connected, or PC keycaps when using keyboard & mouse; `xbox` keeps stock icons; `keyboard` / `kbm` forces PC keycaps; `playstation` / `ps5` forces PlayStation symbols).
 - `F2`, backtick/tilde (`` ` ``), or `F6`: toggles mouse capture (`F1` menu and the world map release and re-acquire automatically).
 - `VICTORY_NATIVE_INPUT=0`: disables native KB/M mode (`VICTORY_KEYBOARD_EVENTS=0|1|log` overrides keyboard event forwarding independently).
 - `VICTORY_DEBUG_PAD=1`: diagnostic log of stand-in pad state changes.

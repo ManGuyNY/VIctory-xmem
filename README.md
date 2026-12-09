@@ -635,7 +635,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_MAP_MOUSE=full` | World map mouse control: `full` (default: real cursor, click=`A`, drag pan, cursor-pivot scroll zoom, RMB=`B`, MMB=`X`, X1/X2=`LB`/`RB`; `VICTORY_MAP_DRAG_SENS`, `VICTORY_MAP_DRAG_INVERT=1`, `VICTORY_MAP_WHEEL_INVERT=1`), `wheel` (scroll zoom only), or `0` (off) |
 | `VICTORY_VEHICLE_AUTO_CENTER=auto` | Vehicle camera auto-center: `auto` (default, 1.5 s hold after mouse movement), `off` (never auto-centers), or `on` (stock behavior). Press `F8` in-game to cycle live |
 | `VICTORY_LMB_MELEE=1` | Off by default: on foot while unarmed, LMB also presses `X` (melee punch) |
-| `VICTORY_PROMPTS=xbox` | On-screen button prompts: `xbox` (default), `keyboard` (keycaps for the active KB/M layout), `playstation` (PS symbols), or `auto` (PlayStation with Sony flags, Xbox with XInput pad, else keyboard) |
+| `VICTORY_PROMPTS=auto` | On-screen button prompts: `auto` (default: PlayStation for connected DualSense/DualShock or Sony flags, Xbox for XInput/HID gamepads, else PC keyboard keycaps), `xbox` (stock), `keyboard` (PC keycaps), or `playstation` (PS symbols) |
 | `VICTORY_KBM_PC=1` | Static controller-style PC keyboard/mouse layout when paired with `VICTORY_NATIVE_INPUT=0` (setting `VICTORY_KBM_PC=1` alone keeps Native PC mode active); see [docs/CONTROLS.md](docs/CONTROLS.md) |
 | `VICTORY_DEBUG_PAD=1` | Diagnostic: logs stand-in pad state changes; see [docs/CONTROLS.md](docs/CONTROLS.md) |
 | `VICTORY_INPUT_TIMING=1` | Diagnostic: logs one bounded 1 s GameInput timing aggregate per second (poll/source/publish/callback/lock/backlog microseconds; no input values logged). Off by default |

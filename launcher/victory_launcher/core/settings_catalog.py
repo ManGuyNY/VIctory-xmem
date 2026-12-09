@@ -968,14 +968,15 @@ _CURATED: dict[str, SettingMeta] = {
         group="Controls, Audio & UI",
         summary=(
             "Replaces the game's on-screen Xbox icons with PC keyboard keycaps or PlayStation "
-            "button symbols at launch. Auto picks PlayStation, Xbox, or keyboard automatically."
+            "button symbols at launch. Auto picks PlayStation for DualSense/DualShock, Xbox for "
+            "Xbox/generic controllers, or PC keycaps for keyboard & mouse."
         ),
-        default_label="Default (Xbox)",
+        default_label="Default (Auto)",
         choice_labels={
+            "auto": "Auto — Detect controller / DualSense / KB&M",
             "xbox": "Xbox — Stock icons",
             "keyboard": "Keyboard — PC keycaps",
             "playstation": "PlayStation — PS symbols",
-            "auto": "Auto — Match active input",
         },
     ),
     "VICTORY_KBM_PC": SettingMeta(
