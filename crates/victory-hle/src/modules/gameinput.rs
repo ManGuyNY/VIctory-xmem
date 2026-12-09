@@ -23,10 +23,14 @@ use crate::{HleExport, HleModule};
 
 mod hid;
 mod hotplug;
+mod taps;
 mod timing;
 
 #[cfg(windows)]
-pub(super) mod mouse;
+pub(crate) mod mouse;
+
+#[cfg(windows)]
+pub use mouse::presenter_window_message;
 
 /// The documented errors.
 pub(crate) const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -171,6 +175,77 @@ fn mouse_invert_y() -> bool {
     static INVERT: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v)));
     *INVERT
+}
+
+/// `VICTORY_LMB_MELEE=1` (off by default): on foot and unarmed, LMB also
+/// presses `X` (melee punch), matching `larp-xmem`.
+#[cfg(windows)]
+fn lmb_melee_enabled() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_LMB_MELEE").is_ok_and(|v| parse_env_flag(&v)));
+    *ON
+}
+
+/// `VICTORY_DEBUG_PAD=1`: log stand-in pad state changes (PR #500).
+#[cfg(windows)]
+pub(super) fn debug_pad() -> bool {
+    static PAD: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_DEBUG_PAD").is_ok_and(|v| parse_env_flag(&v)));
+    *PAD
+}
+
+#[cfg(windows)]
+const PAD_ZERO: PadState = PadState {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+};
+
+#[cfg(windows)]
+fn debug_native_pad(buttons: u8, axes: [f32; 6], pad: PadState) {
+    static LAST: Mutex<PadState> = Mutex::new(PAD_ZERO);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if *last != pad {
+        tracing::info!(
+            buttons = format_args!("{buttons:#04x}"),
+            relay_lt = axes[4],
+            relay_rt = axes[5],
+            lt = pad.left_trigger,
+            rt = pad.right_trigger,
+            pad_buttons = format_args!("{:#x}", pad.buttons),
+            "native pad"
+        );
+        *last = pad;
+    }
+}
+
+#[cfg(windows)]
+fn apply_map_pad(pad: &mut PadState, mp: crate::mapmouse::MapPad) {
+    if mp.a {
+        pad.buttons |= A;
+    }
+    if mp.b {
+        pad.buttons |= B;
+    }
+    if mp.x {
+        pad.buttons |= X;
+    }
+    if mp.left_shoulder {
+        pad.buttons |= LEFT_SHOULDER;
+    }
+    if mp.right_shoulder {
+        pad.buttons |= RIGHT_SHOULDER;
+    }
+    if mp.left_trigger {
+        pad.left_trigger = 1.0;
+    }
+    if mp.right_trigger {
+        pad.right_trigger = 1.0;
+    }
 }
 
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
@@ -791,6 +866,9 @@ struct State {
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
+    /// Short digital tap latch (100 ms / cleared on read) so brief clicks/taps
+    /// on the stand-in pad are never dropped between 8 ms polls and 30 FPS frames.
+    taps: taps::Taps,
     /// Latest `FALLBACK` pad without the mouse camera/map stick baked in, so
     /// per-frame `mouse::sample_for_frame()` can decay, stop, or reverse cleanly
     /// while still preserving physical gamepad sticks and held keyboard axes (#878).
@@ -872,6 +950,7 @@ impl Hub {
                 wheel_hold: (0, 0),
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
+                taps: taps::Taps::default(),
                 #[cfg(windows)]
                 fallback_base: None,
             }),
@@ -1017,55 +1096,88 @@ impl State {
         let (base_stand_in, stand_in) = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let f1_open = victory_core::menu::is_open();
+            let _ = crate::mousehook::refresh_radial_wheel_cache();
+            let on_map_hook = crate::mapmouse::is_map_active();
+            let map_mouse_full = crate::mapmouse::active_full();
+            mouse::sync_overlay_capture(on_map_hook, f1_open);
             let nm = mouse::read_native();
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
+            let seat = crate::vehicle::seat();
+            let driving = seat == crate::vehicle::Seat::Driver;
+            let right_stick_drag = !f1_open
+                && !in_menu
+                && !in_map
+                && !on_map_hook
+                && !in_wheel
+                && keys.iter().any(|k| k.virtual_key == 0xA4);
+            mouse::set_right_stick_mouse_active(right_stick_drag);
+            mouse::set_armed_aiming(
+                !f1_open
+                    && !in_menu
+                    && !in_map
+                    && !on_map_hook
+                    && !in_wheel
+                    && seat == crate::vehicle::Seat::None
+                    && (nm.buttons & 2) != 0
+                    && crate::vehicle::is_unarmed() != Some(true),
+            );
 
             if f1_open {
                 self.wheel_hold = (0, 0);
                 self.zoom_hold = (0, 0);
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
+                let _ = self.taps.poll(PadState::default(), false, now);
                 (PadState::default(), PadState::default())
             } else {
-                // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
-                for (bit, (vk, scan)) in [
-                    (0x7cu8, 0x64u32),
-                    (0x7d, 0x65),
-                    (0x7e, 0x66),
-                    (0x7f, 0x67),
-                    (0x80, 0x68),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if nm.buttons & (1u8 << bit) != 0 && !keys.iter().any(|k| k.virtual_key == vk) {
-                        keys.push(KeyState {
-                            scan_code: scan,
-                            virtual_key: vk,
-                            ..Default::default()
-                        });
-                    }
-                }
-
-                // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
-                // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-                if !in_map {
-                    if nm.wheel > 0 {
-                        self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
-                    } else if nm.wheel < 0 {
-                        self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
-                    }
-                    if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
-                        let vk = self.wheel_hold.0;
-                        let scan = if vk == 0x81 { 0x69 } else { 0x6a };
-                        if !keys.iter().any(|k| k.virtual_key == vk) {
+                // When native mapmouse owns the world map, keep mouse clicks and
+                // scroll on mapmouse (click = A, drag = pan, wheel = zoom, RMB = B)
+                // instead of double-injecting F13..F19 into keyboard_events.
+                if !map_mouse_full {
+                    // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
+                    for (bit, (vk, scan)) in [
+                        (0x7cu8, 0x64u32),
+                        (0x7d, 0x65),
+                        (0x7e, 0x66),
+                        (0x7f, 0x67),
+                        (0x80, 0x68),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if nm.buttons & (1u8 << bit) != 0
+                            && !keys.iter().any(|k| k.virtual_key == vk)
+                        {
                             keys.push(KeyState {
                                 scan_code: scan,
                                 virtual_key: vk,
                                 ..Default::default()
                             });
+                        }
+                    }
+
+                    // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
+                    // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
+                    if !in_map && !on_map_hook {
+                        if nm.wheel > 0 {
+                            self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
+                        } else if nm.wheel < 0 {
+                            self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
+                        }
+                        if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
+                            let vk = self.wheel_hold.0;
+                            let scan = if vk == 0x81 { 0x69 } else { 0x6a };
+                            if !keys.iter().any(|k| k.virtual_key == vk) {
+                                keys.push(KeyState {
+                                    scan_code: scan,
+                                    virtual_key: vk,
+                                    ..Default::default()
+                                });
+                            }
+                        } else {
+                            self.wheel_hold = (0, 0);
                         }
                     } else {
                         self.wheel_hold = (0, 0);
@@ -1075,7 +1187,7 @@ impl State {
                 }
 
                 let mut zoom = (0.0f32, 0.0f32);
-                if in_menu && in_map {
+                if in_menu && in_map && !on_map_hook {
                     if nm.wheel > 0 {
                         self.zoom_hold = (1, now + WHEEL_HOLD_US);
                     } else if nm.wheel < 0 {
@@ -1093,23 +1205,25 @@ impl State {
                 }
 
                 let mut pad = PadState::default();
-                // The wheel first: opened where walking is off, the menu flag
-                // goes down at the next look (`keyboard_events::context`, every
-                // 50 ms), and meanwhile the mouse would step as in a menu.
-                if in_wheel {
+                if on_map_hook {
+                    self.wheel_stick.clear();
+                    self.menu_stepper.clear();
+                    apply_map_pad(&mut pad, crate::mapmouse::pad());
+                } else if in_menu && in_map {
+                    self.wheel_stick.clear();
+                    self.menu_stepper.clear();
+                    pad.left_trigger = zoom.0;
+                    pad.right_trigger = zoom.1;
+                } else if in_wheel || right_stick_drag {
+                    // Radial wheel selection (PR #123) or Left-Alt 360-degree
+                    // right-stick puzzle drag (larp-xmem).
                     self.menu_stepper.clear();
                     let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
                     pad.right_x = wx;
                     pad.right_y = wy;
                 } else if in_menu {
                     self.wheel_stick.clear();
-                    if in_map {
-                        self.menu_stepper.clear();
-                        pad.left_trigger = zoom.0;
-                        pad.right_trigger = zoom.1;
-                    } else {
-                        pad.buttons |= self.menu_stepper.step(now, nm.raw);
-                    }
+                    pad.buttons |= self.menu_stepper.step(now, nm.raw);
                 } else {
                     self.menu_stepper.clear();
                     self.wheel_stick.clear();
@@ -1117,14 +1231,75 @@ impl State {
                         pad.buttons |= arrows_dpad(&keys);
                     }
                 }
-                let base = with_held_axes(pad, victory_loader::keyboard_events::held_axes());
+
+                // PR #500: mirror LMB/RMB onto analog pad triggers outside menus,
+                // map, and car driving (so pull prompts, scripted LT/RT, and
+                // on-foot aim/fire see triggers directly without flooring gas/brake
+                // while shooting from a car).
+                if !in_menu && !in_map && !on_map_hook && !driving {
+                    if nm.buttons & 1 != 0 {
+                        pad.right_trigger = 1.0;
+                        if lmb_melee_enabled()
+                            && seat == crate::vehicle::Seat::None
+                            && crate::vehicle::is_unarmed() == Some(true)
+                        {
+                            pad.buttons |= X;
+                        }
+                    }
+                    if nm.buttons & 2 != 0 {
+                        pad.left_trigger = 1.0;
+                    }
+                }
+
+                let axes = victory_loader::keyboard_events::held_axes();
+                let base = self.taps.poll(
+                    with_held_axes(pad, axes),
+                    mouse::mouse_captured() || on_map_hook,
+                    now,
+                );
                 let with_mouse =
                     mouse::apply_stick(base, nm.stick, true, in_menu, in_map, in_wheel);
+                if debug_pad() {
+                    debug_native_pad(nm.buttons, axes, with_mouse);
+                }
                 (base, with_mouse)
             }
         } else if mouse::enabled() {
-            let (base_raw, stick) = mouse::read_parts(&keys);
-            let base = self.steer.smooth(base_raw, now, key_steer_ms());
+            let f1_open = victory_core::menu::is_open();
+            let _ = crate::mousehook::refresh_radial_wheel_cache();
+            let on_map_hook = crate::mapmouse::is_map_active();
+            let map_mouse_full = crate::mapmouse::active_full();
+            mouse::sync_overlay_capture(on_map_hook, f1_open);
+            let seat = crate::vehicle::seat();
+            let right_stick_drag =
+                !f1_open && !on_map_hook && keys.iter().any(|k| k.virtual_key == 0xA4);
+            mouse::set_right_stick_mouse_active(right_stick_drag);
+            let (mut base_raw, stick) = mouse::read_parts(&keys);
+            mouse::set_armed_aiming(
+                !f1_open
+                    && !on_map_hook
+                    && seat == crate::vehicle::Seat::None
+                    && base_raw.left_trigger > 0.5
+                    && crate::vehicle::is_unarmed() != Some(true),
+            );
+            if map_mouse_full {
+                base_raw.left_trigger = 0.0;
+                base_raw.right_trigger = 0.0;
+            }
+            if on_map_hook {
+                apply_map_pad(&mut base_raw, crate::mapmouse::pad());
+            } else if lmb_melee_enabled()
+                && seat == crate::vehicle::Seat::None
+                && base_raw.right_trigger > 0.5
+                && crate::vehicle::is_unarmed() == Some(true)
+            {
+                base_raw.buttons |= X;
+            }
+            let base = self.taps.poll(
+                self.steer.smooth(base_raw, now, key_steer_ms()),
+                !f1_open && (mouse::mouse_captured() || on_map_hook),
+                now,
+            );
             let with_mouse = mouse::apply_stick(base, stick, false, false, false, false);
             (base, with_mouse)
         } else {
@@ -1347,6 +1522,11 @@ extern "system" fn current_reading(
         "current reading"
     );
     let result = hand(out, found);
+    if let Some(reading) = found
+        && let Value::Pad(pad) = reading.value
+    {
+        state.taps.read(pad);
+    }
     drop(state);
     if let Some((started, acquired)) = started.zip(acquired) {
         report_timing(now(), |p| p.current(started, acquired));
