@@ -1518,6 +1518,10 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
     card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// Whether `card_budget` has already been zeroed by at least one recording
+    /// of this list: a freshly placed `card_pool` buffer holds recycled VRAM
+    /// bytes, so its first renewal zeroes it without copying garbage into `notes`.
+    card_budget_initialized: std::sync::atomic::AtomicBool,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -4654,6 +4658,7 @@ impl Host {
                 indirects,
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                card_budget_initialized: std::sync::atomic::AtomicBool::new(false),
                 indirect_args: Mutex::default(),
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
@@ -7062,10 +7067,13 @@ impl HostList {
             let notes = take_notes(*data);
             deferred.copies.push(Step::Host(notes, (0, 0)));
             drop(deferred);
-            if let Some(card) = card
-                && !crate::indirect::renew_budget(self, card, buffer)
-            {
-                self.zero_card_budget(card);
+            if let Some(card) = card {
+                let copy_notes = self
+                    .card_budget_initialized
+                    .swap(true, Ordering::AcqRel);
+                if !crate::indirect::renew_budget(self, card, buffer, copy_notes) {
+                    self.zero_card_budget(card);
+                }
             }
         }
         // SAFETY: a live buffer.
@@ -7074,9 +7082,10 @@ impl HostList {
 
     /// As [`HostList::budget`], for a clamp pass of one group (`scan`):
     /// at the list's first clamp the pass renews the budget itself
-    /// (`crate::indirect::renew_in_pass`), and the second address is where
-    /// it puts the notes. Else the budget, renewed as before.
-    pub(crate) fn budget_for_pass(&self, scan: bool) -> Option<(u64, Option<u64>)> {
+    /// (`crate::indirect::renew_in_pass`), returning `(notes_gpu, copy_notes)`
+    /// where `copy_notes` is `false` on a freshly placed `card_budget`. Else
+    /// the budget, renewed as before.
+    pub(crate) fn budget_for_pass(&self, scan: bool) -> Option<(u64, Option<(u64, bool)>)> {
         let in_pass = scan
             && crate::indirect::renew_in_pass()
             && crate::indirect::renews()
@@ -7102,11 +7111,14 @@ impl HostList {
         deferred.budget_zeroed = true;
         deferred.copies.push(Step::Host(take_notes(*data), (0, 0)));
         drop(deferred);
+        let copy_notes = self
+            .card_budget_initialized
+            .swap(true, Ordering::AcqRel);
         // SAFETY: live buffers.
         unsafe {
             Some((
                 card.GetGPUVirtualAddress(),
-                Some(buffer.GetGPUVirtualAddress()),
+                Some((buffer.GetGPUVirtualAddress(), copy_notes)),
             ))
         }
     }

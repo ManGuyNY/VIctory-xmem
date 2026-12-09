@@ -668,16 +668,25 @@ fn record_clamp(
 }
 
 const RENEW: &str = r#"
-#define RS "UAV(u0), UAV(u1)"
-RWByteAddressBuffer budget : register(u0);
+#define RS "UAV(u0), UAV(u1), RootConstants(num32BitConstants=1, b0)"
+globallycoherent RWByteAddressBuffer budget : register(u0);
 RWByteAddressBuffer notes : register(u1);
+cbuffer Renew : register(b0) { uint copy_notes; };
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
-    notes.Store4(4, budget.Load4(4));
-    notes.Store2(20, budget.Load2(20));
-    budget.Store4(0, uint4(0, 0, 0, 0));
-    budget.Store3(16, uint3(0, 0, 0));
+    if (copy_notes != 0) {
+        notes.Store4(4, budget.Load4(4));
+        notes.Store2(20, budget.Load2(20));
+    }
+    uint prev;
+    budget.InterlockedExchange(0, 0, prev);
+    budget.InterlockedExchange(4, 0, prev);
+    budget.InterlockedExchange(8, 0, prev);
+    budget.InterlockedExchange(12, 0, prev);
+    budget.InterlockedExchange(16, 0, prev);
+    budget.InterlockedExchange(20, 0, prev);
+    budget.InterlockedExchange(24, 0, prev);
 }
 "#;
 
@@ -712,16 +721,23 @@ pub(crate) fn renew_in_pass() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RENEW_IN_PASS").is_none_or(|v| v != "0"))
 }
 
-pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D12Resource) -> bool {
+pub(crate) fn renew_budget(
+    list: &HostList,
+    card: &ID3D12Resource,
+    notes: &ID3D12Resource,
+    copy_notes: bool,
+) -> bool {
     let (Some(c), Some(precise)) = (renew(), list.list.precise()) else {
         return false;
     };
     let l: &ID3D12GraphicsCommandList = &list.list;
+    let flag = u32::from(copy_notes);
     unsafe {
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         l.SetComputeRootUnorderedAccessView(0, card.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(1, notes.GetGPUVirtualAddress());
+        l.SetComputeRoot32BitConstants(2, 1, (&raw const flag).cast(), 0);
         l.Dispatch(1, 1, 1);
         crate::waits::record_buffer(
             precise,
