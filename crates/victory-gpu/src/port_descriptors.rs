@@ -404,10 +404,9 @@ pub(crate) fn mark_range(to: u64, n: u64) -> u64 {
                     for i in lo..hi {
                         (*slots_ptr.add(i)).store(1, Release);
                     }
-                    let c = &*chunks_ptr.add(chunk);
-                    if c.load(Relaxed) == 0 {
-                        c.store(1, Release);
-                    }
+                    // Publish the chunk unconditionally after the slot stores so a
+                    // concurrent `take()` swap(0) cannot orphan them.
+                    (*chunks_ptr.add(chunk)).store(1, Release);
                 }
             }
             return (end - first) as u64;
