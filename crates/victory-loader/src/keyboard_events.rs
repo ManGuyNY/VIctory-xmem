@@ -279,6 +279,29 @@ static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub(crate) static IN_VEHICLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Entity-memory seat synced from `victory_hle::vehicle::seat()` (`0` = on foot,
+/// `1` = car/bike/boat driver, `2` = aircraft pilot, `3` = passenger, `u8::MAX` = unknown).
+const SEAT_DRIVER: u8 = 1;
+const SEAT_AIRCRAFT_PILOT: u8 = 2;
+const SEAT_UNKNOWN: u8 = u8::MAX;
+static SEAT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SEAT_UNKNOWN);
+
+/// Updates the known player seat from build 1.0.2.1 ECS state (`victory_hle::vehicle`).
+pub fn set_seat(seat: u8) {
+    SEAT.store(seat, Ordering::Relaxed);
+}
+
+fn seat_is_driver() -> bool {
+    SEAT.load(Ordering::Relaxed) == SEAT_DRIVER
+}
+
+fn seat_is_aircraft() -> Option<bool> {
+    match SEAT.load(Ordering::Relaxed) {
+        SEAT_UNKNOWN => None,
+        s => Some(s == SEAT_AIRCRAFT_PILOT),
+    }
+}
+
 /// On-foot walk modifier (scales LX/LY to [`WALK_SCALE`]; auto-clears in menus/vehicles).
 static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -409,10 +432,10 @@ fn in_menu_now(base: usize) -> bool {
     let (mut play, mut nav) = (false, false);
     for a in (0..count).map(|i| array + i * 0x160) {
         let id = read32(a + 0x128);
-        let active = read32(a + 0x158) & 2 != 0;
+        let flags = read32(a + 0x158);
         if id == PLAY_ACTION {
-            play = active;
-        } else if active && MENU_ACTIONS.contains(&id) {
+            play = flags & 2 != 0;
+        } else if flags & (2 | 8) != 0 && MENU_ACTIONS.contains(&id) {
             nav = true;
         }
     }
@@ -450,6 +473,11 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
 
 fn action_active(action: usize) -> bool {
     action != 0 && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & 2 != 0
+}
+
+fn menu_action_active(action: usize) -> bool {
+    action != 0
+        && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & (2 | 8) != 0
 }
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
@@ -492,7 +520,9 @@ fn watch_menus(base: usize) {
         let navs: Vec<u32> = MENU_ACTIONS
             .iter()
             .zip(menu_ptrs.iter_mut())
-            .filter_map(|(&id, cached)| action_active(find_action(base, id, cached)).then_some(id))
+            .filter_map(|(&id, cached)| {
+                menu_action_active(find_action(base, id, cached)).then_some(id)
+            })
             .collect();
         let nav = !navs.is_empty();
         // (Not while the key is still down: the actions come on a frame or two after it.)
@@ -591,16 +621,45 @@ fn apply_press(
     apply_press_many(held, key, &[(source, axis, value)], emit);
 }
 
+/// The virtual keys the mouse buttons are injected as (F13, F14, F15). Outside
+/// car driving, `gameinput.rs` mirrors LMB/RMB onto pad RT/LT directly (PR #500),
+/// so a trigger source resolved from the click's own action must not be sent as
+/// well (prevents RMB from firing both LT and RT in pull prompts).
+const MOUSE_BUTTON_KEYS: [u32; 3] = [0x7c, 0x7d, 0x7e];
+
 fn apply_press_many(
     held: &mut Vec<HeldKey>,
     key: u32,
     sources: &[(u32, bool, f32)],
+    emit: impl FnMut(u32, u32, f32),
+) {
+    apply_press_many_with_filter(held, key, sources, !seat_is_driver(), emit);
+}
+
+fn apply_press_many_with_filter(
+    held: &mut Vec<HeldKey>,
+    key: u32,
+    sources: &[(u32, bool, f32)],
+    suppress_mouse_triggers: bool,
     mut emit: impl FnMut(u32, u32, f32),
 ) {
     if held.iter().any(|h| h.key == key) || sources.is_empty() {
         return;
     }
-    for &(source, axis, value) in sources {
+    let filtered: Vec<(u32, bool, f32)> =
+        if suppress_mouse_triggers && MOUSE_BUTTON_KEYS.contains(&key) {
+            sources
+                .iter()
+                .copied()
+                .filter(|&(source, _, _)| !is_trigger(source))
+                .collect()
+        } else {
+            sources.to_vec()
+        };
+    if filtered.is_empty() {
+        return;
+    }
+    for &(source, axis, value) in &filtered {
         if axis {
             let before = axis_value(held, source);
             held.push(HeldKey {
@@ -995,14 +1054,28 @@ fn is_axis(source: u32) -> bool {
     matches!(source, 0x3009 | 0x300c | 0x3010..=0x3013)
 }
 
+/// Converts a binding record's direction flag into its initial pad-axis value.
+/// Stick axes are bipolar (`flags == 1` -> `-1.0`), whereas LT (`0x3009`) and
+/// RT (`0x300c`) are separate unipolar `0.0..=1.0` triggers (PR #123).
+fn bound_axis_value(source: u32, flags: u32) -> f32 {
+    if is_axis(source) && !is_trigger(source) && flags == 1 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
 /// Chord/combo binding entry vtable (`0x1465B4E00`, e.g. `INPUT_SPECIAL_ABILITY` = `L3 + R3`,
 /// `INPUT_SELECT_ITEM_WHEEL` = `RB + DDown`): ALL pad sources in `desc` must be held together.
 const CHORD_ENTRY_VTABLE: usize = 0x65b_4e00;
 
-/// Plane-specific actions that the title may keep flagged active across all vehicles.
-/// Gated by [`in_plane_now`] so `A`/`D`/`I`/`J`/`K`/`L` only trigger them in planes, never in
-/// cars, bikes, boats, helicopters, or on foot.
-const PLANE_ONLY_ACTIONS: [u32; 8] = [
+/// Aircraft-specific actions that the title may keep flagged active across all vehicles.
+/// Gated by [`in_plane_now`] (backed by build 1.0.2.1 ECS `Seat::AircraftPilot`, covering
+/// planes, helicopters, and blimps, with an action-table fallback) so `W`/`S`/`A`/`D`/`I`/`J`/`K`/`L`
+/// hit aircraft throttle/yaw/pitch/roll in aircraft without ever shadowing cars, bikes, or boats.
+const PLANE_ONLY_ACTIONS: [u32; 20] = [
+    joaat("INPUT_VEH_PLANE_THROTTLE_UP"),
+    joaat("INPUT_VEH_PLANE_THROTTLE_DOWN"),
     joaat("INPUT_VEH_PLANE_YAW_LEFT"),
     joaat("INPUT_VEH_PLANE_YAW_RIGHT"),
     joaat("INPUT_VEH_PLANE_ROLL_LEFT_ONLY"),
@@ -1011,6 +1084,16 @@ const PLANE_ONLY_ACTIONS: [u32; 8] = [
     joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY"),
     joaat("INPUT_VEH_PLANE_PITCH_DOWN_ONLY"),
     joaat("INPUT_VEH_PLANE_PITCH_UD"),
+    joaat("INPUT_VEH_FLY_THROTTLE_UP"),
+    joaat("INPUT_VEH_FLY_THROTTLE_DOWN"),
+    joaat("INPUT_VEH_FLY_YAW_LEFT"),
+    joaat("INPUT_VEH_FLY_YAW_RIGHT"),
+    joaat("INPUT_VEH_FLY_ROLL_LEFT_ONLY"),
+    joaat("INPUT_VEH_FLY_ROLL_RIGHT_ONLY"),
+    joaat("INPUT_VEH_FLY_ROLL_LR"),
+    joaat("INPUT_VEH_FLY_PITCH_UP_ONLY"),
+    joaat("INPUT_VEH_FLY_PITCH_DOWN_ONLY"),
+    joaat("INPUT_VEH_FLY_PITCH_UD"),
 ];
 
 const PLANE_CHECK_ACTION: u32 = joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY");
@@ -1029,6 +1112,9 @@ fn is_plane_context(veh: bool, plane_pitch_up: bool, non_plane_veh: bool) -> boo
 }
 
 fn in_plane_now(base: usize) -> bool {
+    if let Some(aircraft) = seat_is_aircraft() {
+        return aircraft;
+    }
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
@@ -1117,7 +1203,7 @@ fn resolve_sources_with_flags(
                 continue;
             }
             let axis = is_axis(source);
-            let value = if axis && flags == 1 { -1.0 } else { 1.0 };
+            let value = bound_axis_value(source, flags);
             out.push((source, axis, value));
             if !is_chord {
                 break;
@@ -1170,9 +1256,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
         play
     };
     let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
+    let in_aircraft = seat_is_aircraft().unwrap_or(false);
     let send = |source: u32, kind: u32, value: f32| {
         let final_val = if kind == 3 {
-            if in_veh && source == 0x3010 {
+            if in_veh && !in_aircraft && source == 0x3010 {
                 STEER_RAMP
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -1232,13 +1319,47 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            let (resolved, fallback) = match resolve_active_sources(base, &actions) {
-                Some(hit) => (Some(hit), false),
-                None if in_menu => {
-                    let fb = menu_fallback_actions(&menu);
-                    (resolve_sources_with_flags(base, &fb, 8), true)
+            let in_wheel = IN_WHEEL.load(Ordering::Relaxed);
+            // While a radial wheel is open, R -> console X (0x3007) and F -> console Y
+            // (0x3004) with direct pad fallback so scripted wheel prompts (including
+            // the tutorial pill cutscene, #840) and wheel actions never drop (PR #123).
+            let wheel_override: Option<(&[u32], u32)> = if in_wheel {
+                const WHEEL_X: [u32; 6] = [
+                    joaat("INPUT_FRONTEND_X"),
+                    joaat("INPUT_FRONTEND_RLEFT"),
+                    joaat("INPUT_SCRIPT_RLEFT"),
+                    joaat("INPUT_CONTEXT_X"),
+                    joaat("INPUT_GAME_MENU_OPTION"),
+                    joaat("INPUT_MAP_MENU_OPTION"),
+                ];
+                const WHEEL_Y: [u32; 4] = [
+                    joaat("INPUT_FRONTEND_Y"),
+                    joaat("INPUT_FRONTEND_RUP"),
+                    joaat("INPUT_SCRIPT_RUP"),
+                    joaat("INPUT_CONTEXT_Y"),
+                ];
+                match key {
+                    0x52 => Some((&WHEEL_X, 0x3007)),
+                    0x46 => Some((&WHEEL_Y, 0x3004)),
+                    _ => None,
                 }
-                None => (None, false),
+            } else {
+                None
+            };
+            let (resolved, fallback) = if let Some((ids, direct)) = wheel_override {
+                match resolve_active_sources(base, ids) {
+                    Some(hit) => (Some(hit), false),
+                    None => (Some((0, vec![(direct, false, 1.0)])), true),
+                }
+            } else {
+                match resolve_active_sources(base, &actions) {
+                    Some(hit) => (Some(hit), false),
+                    None if in_menu => {
+                        let fb = menu_fallback_actions(&menu);
+                        (resolve_sources_with_flags(base, &fb, 8), true)
+                    }
+                    None => (None, false),
+                }
             };
             if let Some((id, sources)) = resolved {
                 // (Also where walking is off: a wheel's key that opens it is
@@ -2020,5 +2141,62 @@ mod tests {
         assert_eq!(should_start_events(false, Some("1")), Some(true));
         assert_eq!(should_start_events(false, Some("log")), Some(false));
         assert_eq!(should_start_events(true, Some("log")), Some(false));
+    }
+
+    #[test]
+    fn trigger_binding_direction_never_suppresses_left_trigger() {
+        assert_eq!(bound_axis_value(0x3009, 1), 1.0);
+        assert_eq!(bound_axis_value(0x300c, 1), 1.0);
+        assert_eq!(bound_axis_value(0x3010, 1), -1.0);
+        assert_eq!(bound_axis_value(0x3010, 0), 1.0);
+    }
+
+    #[test]
+    fn a_mouse_button_sends_no_trigger_source_off_driver_seat() {
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press_many_with_filter(
+            &mut held,
+            0x7d,
+            &[(0x300c, false, 1.0), (0x3006, false, 1.0)],
+            true,
+            |s, k, v| events.push((s, k, v)),
+        );
+        assert_eq!(events, [(0x3006, 7, 1.0)]);
+        assert_eq!(held.len(), 1);
+
+        // Keyboard keys keep their trigger sources.
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press_many_with_filter(
+            &mut held,
+            u32::from(b'Z'),
+            &[(0x300c, false, 1.0)],
+            true,
+            |s, k, v| events.push((s, k, v)),
+        );
+        assert_eq!(events, [(0x300c, 7, 1.0)]);
+    }
+
+    #[test]
+    fn default_native_keys_cover_aircraft_throttle_heli_zoom_and_right_shift() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let find_play = |vk: u32| {
+            map.iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, play, _)| play.as_slice())
+                .expect("key missing from default native keys")
+        };
+        assert_eq!(find_play(b'W' as u32)[0], joaat("INPUT_VEH_PLANE_THROTTLE_UP"));
+        assert_eq!(find_play(b'W' as u32)[1], joaat("INPUT_VEH_FLY_THROTTLE_UP"));
+        assert_eq!(find_play(b'S' as u32)[0], joaat("INPUT_VEH_PLANE_THROTTLE_DOWN"));
+        assert_eq!(find_play(b'S' as u32)[1], joaat("INPUT_VEH_FLY_THROTTLE_DOWN"));
+        assert!(find_play(b'I' as u32).contains(&joaat("INPUT_VEH_FLY_PITCH_DOWN_ONLY")));
+        assert!(find_play(b'K' as u32).contains(&joaat("INPUT_VEH_FLY_PITCH_UP_ONLY")));
+        assert!(find_play(b'J' as u32).contains(&joaat("INPUT_VEH_FLY_ROLL_LEFT_ONLY")));
+        assert!(find_play(b'L' as u32).contains(&joaat("INPUT_VEH_FLY_ROLL_RIGHT_ONLY")));
+        assert!(find_play(0x81).contains(&joaat("INPUT_SNIPER_ZOOM_IN_ONLY")));
+        assert!(find_play(0x82).contains(&joaat("INPUT_SNIPER_ZOOM_OUT_ONLY")));
+        assert!(find_play(0xa1).contains(&joaat("INPUT_SPRINT")));
     }
 }

@@ -1105,6 +1105,11 @@ impl State {
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
             let seat = crate::vehicle::seat();
+            victory_loader::keyboard_events::set_seat(if crate::vehicle::active() {
+                seat as u8
+            } else {
+                u8::MAX
+            });
             let driving = seat == crate::vehicle::Seat::Driver;
             let right_stick_drag = !f1_open
                 && !in_menu
