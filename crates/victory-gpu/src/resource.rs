@@ -5114,12 +5114,12 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             {
                 let mut all = textures_write();
-                if fills(&self.desc) {
-                    sweep_members().remove(&address);
-                } else {
-                    target_members().remove(&address);
-                }
                 all.remove(&address);
+            }
+            if fills(&self.desc) {
+                sweep_members().remove(&address);
+            } else {
+                target_members().remove(&address);
             }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
