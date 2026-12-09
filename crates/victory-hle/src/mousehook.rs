@@ -133,9 +133,18 @@ pub fn active() -> bool {
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
     let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+    let prev = RADIAL_WHEEL_CACHED.swap(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    if open != prev {
+        tracing::info!(open, "mouse camera: radial wheel HUD state changed");
+    }
     open
+}
+
+/// Whether the weapon / equipment / radio wheel is currently open (either via
+/// `keyboard_events::IN_WHEEL` or the title's live `hud_quick_select` component).
+pub fn radial_wheel_open() -> bool {
+    cached_radial_wheel_active()
 }
 
 fn cached_radial_wheel_active() -> bool {

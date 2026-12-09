@@ -289,8 +289,11 @@ pub(super) struct WheelStick {
 }
 
 impl WheelStick {
-    const RADIUS: f32 = 95.0;
-    const DEAD_ZONE: f32 = 0.14;
+    const RADIUS: f32 = 64.0;
+    const DEAD_ZONE: f32 = 0.12;
+    /// Radial deadzone floor matching RAGE's weapon-wheel right-stick threshold
+    /// (~0.24–0.35) so a short mouse flick immediately highlights the target wedge.
+    const OUT_MIN: f32 = 0.40;
 
     pub(super) fn clear(&mut self) {
         self.x = 0.0;
@@ -309,7 +312,13 @@ impl WheelStick {
         if len < Self::DEAD_ZONE {
             (0.0, 0.0)
         } else {
-            (self.x, self.y)
+            let t = ((len - Self::DEAD_ZONE) / (1.0 - Self::DEAD_ZONE)).clamp(0.0, 1.0);
+            let mag = Self::OUT_MIN + (1.0 - Self::OUT_MIN) * t;
+            let k = mag / len.min(1.0);
+            (
+                (self.x * k).clamp(-1.0, 1.0),
+                (self.y * k).clamp(-1.0, 1.0),
+            )
         }
     }
 }
@@ -1213,7 +1222,9 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
     let native = native_input();
     let in_menu = native && victory_loader::keyboard_events::IN_MENU.load(Relaxed);
     let in_map = native && victory_loader::keyboard_events::IN_MAP.load(Relaxed);
-    let in_wheel = native && victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
+    let in_wheel = native
+        && (victory_loader::keyboard_events::IN_WHEEL.load(Relaxed)
+            || crate::mousehook::radial_wheel_open());
     apply_stick(base, stick, native, in_menu, in_map, in_wheel)
 }
 
@@ -1286,6 +1297,17 @@ mod tests {
         assert_eq!((drag.right_x, drag.right_y), (0.0, 0.0));
         let map_full = apply_stick_with(idle, [0.80, -0.40], true, true, true, false, false, false, true);
         assert_eq!((map_full.left_x, map_full.left_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_stick_clears_radial_deadzone_and_holds_direction() {
+        let mut ws = WheelStick::default();
+        assert_eq!(ws.step((2, 0), 1.0), (0.0, 0.0));
+        // Gentle flick to the right (~16 px) clears RAGE's ~0.35 radial wheel deadzone.
+        let (rx, ry) = ws.step((16, 0), 1.0);
+        assert!(rx >= 0.45 && ry.abs() < 1e-5, "got ({rx}, {ry})");
+        // Holding still keeps the selected wedge active.
+        assert_eq!(ws.step((0, 0), 1.0), (rx, ry));
     }
 
     #[test]

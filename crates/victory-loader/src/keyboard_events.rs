@@ -275,6 +275,15 @@ pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// a slight move turned the camera on and on.
 static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Live radial-wheel HUD visibility (`hud_quick_select`) synced from
+/// `victory_hle::mousehook::refresh_radial_wheel_cache()`.
+static RADIAL_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Updates whether the title's radial wheel HUD (`hud_quick_select`) is visible.
+pub fn set_radial_hud(open: bool) {
+    RADIAL_HUD.store(open, Ordering::Relaxed);
+}
+
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
 pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -525,7 +534,8 @@ fn watch_menus(base: usize) {
         if !radial && WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
             WHEEL_OPENED.store(false, Ordering::Relaxed);
         }
-        let radial = radial && WHEEL_OPENED.load(Ordering::Relaxed);
+        let radial =
+            (radial && WHEEL_OPENED.load(Ordering::Relaxed)) || RADIAL_HUD.load(Ordering::Relaxed);
         let (menu, wheel) = context(action_active(play), nav, wheel_hold_active(now), radial);
         let map_move = find_action(base, MAP_MOVE_ACTION, &mut map_move_ptr);
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
@@ -1240,7 +1250,8 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
     }
     let base = IMAGE.load(Ordering::Relaxed);
-    let in_menu = in_menu_now(base) && !IN_WHEEL.load(Ordering::Relaxed);
+    let wheel_now = IN_WHEEL.load(Ordering::Relaxed) || RADIAL_HUD.load(Ordering::Relaxed);
+    let in_menu = in_menu_now(base) && !wheel_now;
     // In play the arrow keys are the stand-in pad's d-pad ([`arrows_are_dpad`]);
     // one pressed in a menu is still released below.
     if e.kind == 7 && !in_menu && arrows_are_dpad() && ARROWS.contains(&key) {
@@ -1316,7 +1327,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            let in_wheel = IN_WHEEL.load(Ordering::Relaxed);
+            let in_wheel = IN_WHEEL.load(Ordering::Relaxed) || RADIAL_HUD.load(Ordering::Relaxed);
             // While a radial wheel is open, R -> console X (0x3007) and F -> console Y
             // (0x3004) with direct pad fallback so scripted wheel prompts (including
             // the tutorial pill cutscene, #840) and wheel actions never drop (PR #123).
@@ -1388,7 +1399,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 let mut wh = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
                 if wh.is_some_and(|(k, _, _)| k == key) {
                     *wh = None;
-                    IN_WHEEL.store(false, Ordering::Relaxed);
+                    IN_WHEEL.store(RADIAL_HUD.load(Ordering::Relaxed), Ordering::Relaxed);
                 }
             }
             apply_release(&mut held, key, send);

@@ -218,6 +218,8 @@ fn debug_native_pad(buttons: u8, axes: [f32; 6], pad: PadState) {
             relay_rt = axes[5],
             lt = pad.left_trigger,
             rt = pad.right_trigger,
+            rx = pad.right_x,
+            ry = pad.right_y,
             pad_buttons = format_args!("{:#x}", pad.buttons),
             "native pad"
         );
@@ -1110,14 +1112,16 @@ impl State {
         let (base_stand_in, stand_in) = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let f1_open = victory_core::menu::is_open();
-            let _ = crate::mousehook::refresh_radial_wheel_cache();
+            let radial_hud = crate::mousehook::refresh_radial_wheel_cache();
+            victory_loader::keyboard_events::set_radial_hud(radial_hud);
             let on_map_hook = crate::mapmouse::is_map_active();
             let map_mouse_full = crate::mapmouse::active_full();
             mouse::sync_overlay_capture(on_map_hook, f1_open);
             let nm = mouse::read_native();
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
-            let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
+            let in_wheel =
+                victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed) || radial_hud;
             let seat = crate::vehicle::seat();
             victory_loader::keyboard_events::set_seat(if crate::vehicle::active() {
                 seat as u8
