@@ -1156,14 +1156,19 @@ impl State {
                 self.zoom_hold = (0, 0);
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
+                victory_loader::keyboard_events::clear_pad_buttons();
                 let _ = self.taps.poll(PadState::default(), false, now);
                 (PadState::default(), PadState::default())
             } else {
+                let wheel_triggers = in_wheel && !in_menu && !in_map && !on_map_hook && !driving;
                 // When native mapmouse owns the world map, keep mouse clicks and
                 // scroll on mapmouse (click = A, drag = pan, wheel = zoom, RMB = B)
                 // instead of double-injecting F13..F19 into keyboard_events.
                 if !map_mouse_full {
                     // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
+                    // Inside the radial wheel on foot, LMB/RMB already mirror directly onto
+                    // pad RT/LT below (cycling weapons inside a slot), so skip F13/F14 here
+                    // to avoid forwarding raw keyboard events that flip LAST_ACTIVE_SOURCE.
                     for (bit, (vk, scan)) in [
                         (0x7cu8, 0x64u32),
                         (0x7d, 0x65),
@@ -1174,6 +1179,9 @@ impl State {
                     .into_iter()
                     .enumerate()
                     {
+                        if wheel_triggers && bit < 2 {
+                            continue;
+                        }
                         if nm.buttons & (1u8 << bit) != 0
                             && !keys.iter().any(|k| k.virtual_key == vk)
                         {
@@ -1185,9 +1193,10 @@ impl State {
                         }
                     }
 
-                    // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
-                    // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-                    if !in_map && !on_map_hook {
+                    // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map and
+                    // radial wheel, or RT/LT map zoom / wheel slot cycling, latched briefly
+                    // so 20-30 FPS polls never miss notches.
+                    if !in_map && !on_map_hook && !wheel_triggers {
                         if nm.wheel > 0 {
                             self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
                         } else if nm.wheel < 0 {
@@ -1214,16 +1223,16 @@ impl State {
                 }
 
                 let mut zoom = (0.0f32, 0.0f32);
-                if in_menu && in_map && !on_map_hook {
+                if (in_menu && in_map && !on_map_hook) || wheel_triggers {
                     if nm.wheel > 0 {
                         self.zoom_hold = (1, now + WHEEL_HOLD_US);
                     } else if nm.wheel < 0 {
                         self.zoom_hold = (2, now + WHEEL_HOLD_US);
                     }
                     if self.zoom_hold.0 == 1 && now <= self.zoom_hold.1 {
-                        zoom.1 = 1.0; // RT = zoom in
+                        zoom.1 = 1.0; // RT = map zoom in / next weapon in wheel slot
                     } else if self.zoom_hold.0 == 2 && now <= self.zoom_hold.1 {
-                        zoom.0 = 1.0; // LT = zoom out
+                        zoom.0 = 1.0; // LT = map zoom out / prev weapon in wheel slot
                     } else {
                         self.zoom_hold = (0, 0);
                     }
@@ -1248,6 +1257,13 @@ impl State {
                     let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
                     pad.right_x = wx;
                     pad.right_y = wy;
+                    if wheel_triggers {
+                        pad.left_trigger = zoom.0;
+                        pad.right_trigger = zoom.1;
+                    }
+                    if victory_loader::keyboard_events::arrows_are_dpad() {
+                        pad.buttons |= arrows_dpad(&keys);
+                    }
                 } else if in_menu {
                     self.wheel_stick.clear();
                     pad.buttons |= self.menu_stepper.step(now, nm.raw);
@@ -1260,13 +1276,14 @@ impl State {
                 }
 
                 // PR #500: mirror LMB/RMB onto analog pad triggers outside menus,
-                // map, and car driving (so pull prompts, scripted LT/RT, and
-                // on-foot aim/fire see triggers directly without flooring gas/brake
-                // while shooting from a car).
+                // map, and car driving (so pull prompts, scripted LT/RT, wheel slot
+                // cycling, and on-foot aim/fire see triggers directly without flooring
+                // gas/brake while shooting from a car).
                 if !in_menu && !in_map && !on_map_hook && !driving {
                     if nm.buttons & 1 != 0 {
                         pad.right_trigger = 1.0;
                         if lmb_melee_enabled()
+                            && !in_wheel
                             && seat == crate::vehicle::Seat::None
                             && crate::vehicle::is_unarmed() == Some(true)
                         {
@@ -1277,6 +1294,11 @@ impl State {
                         pad.left_trigger = 1.0;
                     }
                 }
+
+                // Native pad-routed radial wheel buttons (Tab/Mouse4 -> LB,
+                // Q/R/F/Space/Backspace inside wheel -> RB/X/Y/A/B).
+                let pressed_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+                pad.buttons |= victory_loader::keyboard_events::sync_pad_buttons(&pressed_vks);
 
                 let axes = victory_loader::keyboard_events::held_axes();
                 let base = self.taps.poll(

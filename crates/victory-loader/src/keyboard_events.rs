@@ -73,6 +73,7 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
     let menu_open = victory_core::menu::is_open();
     if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
         release_all_held(true);
+        clear_pad_buttons();
         DOWN.lock().unwrap_or_else(|p| p.into_inner()).clear();
         *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
         IN_WHEEL.store(false, Ordering::Relaxed);
@@ -81,7 +82,9 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
         return;
     }
     // SAFETY: on the title's thread, with the title's handler and object.
-    unsafe { translate(me, &e) };
+    if unsafe { translate(me, &e) } {
+        return;
+    }
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;
     // SAFETY: the buffer object's count; read without its lock, for the log only.
     let before = unsafe { count.read_volatile() };
@@ -280,8 +283,143 @@ static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static RADIAL_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Updates whether the title's radial wheel HUD (`hud_quick_select`) is visible.
+/// When the HUD closes after the wheel key was already released, clears [`IN_WHEEL`]
+/// immediately rather than waiting up to 50 ms for [`watch_menus`].
 pub fn set_radial_hud(open: bool) {
-    RADIAL_HUD.store(open, Ordering::Relaxed);
+    let was = RADIAL_HUD.swap(open, Ordering::Relaxed);
+    if was
+        && !open
+        && WHEEL_HOLD
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+    {
+        IN_WHEEL.store(false, Ordering::Relaxed);
+    }
+}
+
+/// GameInput `PadState.buttons` bitmasks (matching `victory-hle/src/modules/gameinput.rs`)
+/// for radial-wheel controls routed through the stand-in gamepad reading.
+const PAD_BTN_A: u32 = 0x4;
+const PAD_BTN_B: u32 = 0x8;
+const PAD_BTN_X: u32 = 0x10;
+const PAD_BTN_Y: u32 = 0x20;
+const PAD_BTN_LB: u32 = 0x400;
+const PAD_BTN_RB: u32 = 0x800;
+
+/// Keys currently held as native GameInput `PadState.buttons` (`(vk, button_bit)`):
+/// radial-wheel open (`Tab`/`Mouse4` -> `LB`) and in-wheel actions (`Q`/`R`/`F`/`Space`/`Backspace`
+/// -> `RB`/`X`/`Y`/`A`/`B`) go through `GameInput::GetGamepadState` so both `BroadcastPadEvents`
+/// (`INPUT_SYS`) and raw `CPad` (`0x1405390a0`) see the press/release cleanly without forwarding
+/// raw keyboard events that flip `LAST_ACTIVE_SOURCE` away from gamepad.
+static PAD_HELD_BUTTONS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+/// Keys whose press was routed through [`PAD_HELD_BUTTONS`] and whose matching `kind == 11`
+/// release should also be suppressed from forwarding to `BUFFER_HANDLER`.
+static PAD_SUPPRESSED_KEYS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Rising-edge pad button bits latched by [`press_pad_button`] so fast quick-taps (e.g. short
+/// `Tab` weapon draw/holster or quick `Q` panel switch inside the wheel) reach `GameInput` even
+/// if the key is physically released before the next 8 ms poll.
+static PAD_PENDING_TAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn wheel_pad_button(key: u32) -> Option<u32> {
+    match key {
+        0x51 => Some(PAD_BTN_RB), // Q -> RB (switch inventory panels: Weapons <-> Items/Gear)
+        0x52 => Some(PAD_BTN_X),  // R -> X (wheel X prompts, tutorial pill cutscene #840)
+        0x46 => Some(PAD_BTN_Y),  // F -> Y (wheel Y prompts)
+        0x20 => Some(PAD_BTN_A),  // Space -> A (wheel A prompts)
+        0x08 => Some(PAD_BTN_B),  // Backspace -> B (wheel B prompts)
+        _ => None,
+    }
+}
+
+fn pad_button_for_wheel_open(id: u32, sources: &[(u32, bool, f32)]) -> Option<u32> {
+    if id == OPEN_WHEEL_ACTION && sources.len() == 1 && !sources[0].1 && sources[0].0 == 0x3008 {
+        Some(PAD_BTN_LB)
+    } else {
+        None
+    }
+}
+
+fn press_pad_button(key: u32, bit: u32) {
+    {
+        let mut held = PAD_HELD_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+        if !held.iter().any(|&(k, _)| k == key) {
+            held.push((key, bit));
+        }
+    }
+    let mut sup = PAD_SUPPRESSED_KEYS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if !sup.contains(&key) {
+        sup.push(key);
+    }
+    PAD_PENDING_TAPS.fetch_or(bit, Ordering::Relaxed);
+}
+
+fn release_pad_button(key: u32) -> bool {
+    let was_held = {
+        let mut held = PAD_HELD_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+        let before = held.len();
+        held.retain(|&(k, _)| k != key);
+        held.len() != before
+    };
+    let was_sup = {
+        let mut sup = PAD_SUPPRESSED_KEYS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let before = sup.len();
+        sup.retain(|&k| k != key);
+        sup.len() != before
+    };
+    was_held || was_sup
+}
+
+/// Synchronizes pad-routed radial-wheel buttons against physically held virtual keys
+/// on every 8 ms `gameinput` poll and returns the active `PadState.buttons` bitmask.
+/// Dropping released keys here delivers `LB` release on the very first 8 ms poll and
+/// prevents buttons from sticking across `Alt+Tab` or focus loss.
+pub fn sync_pad_buttons(pressed_vks: &[u8]) -> u32 {
+    let taps = PAD_PENDING_TAPS.swap(0, Ordering::Relaxed);
+    let mut released = Vec::new();
+    let bits = {
+        let mut held = PAD_HELD_BUTTONS.lock().unwrap_or_else(|p| p.into_inner());
+        held.retain(|&(vk, _)| {
+            let still_down = u8::try_from(vk).is_ok_and(|b| pressed_vks.contains(&b));
+            if !still_down {
+                released.push(vk);
+            }
+            still_down
+        });
+        held.iter().fold(0u32, |acc, &(_, bit)| acc | bit)
+    };
+    if !released.is_empty() {
+        let cleared_wheel = {
+            let mut wh = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+            if wh.is_some_and(|(wk, _, _)| released.contains(&wk)) {
+                *wh = None;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared_wheel {
+            IN_WHEEL.store(RADIAL_HUD.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+    bits | taps
+}
+
+/// Clears all pad-routed radial-wheel buttons (e.g. when the `F1` overlay opens).
+pub fn clear_pad_buttons() {
+    PAD_PENDING_TAPS.store(0, Ordering::Relaxed);
+    PAD_HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
+    PAD_SUPPRESSED_KEYS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
 }
 
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
@@ -860,6 +998,11 @@ pub fn held_axes() -> [f32; 6] {
 /// stick). Into a menu at once, where they did not bring up the controller screen (and a menu
 /// that saw W's trigger held would act on it); out of one with the next key ([`PENDING`]).
 fn release_all_held(into_menu: bool) {
+    PAD_PENDING_TAPS.store(0, Ordering::Relaxed);
+    PAD_HELD_BUTTONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
     let Some((object, handler)) = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) else {
         return;
     };
@@ -1227,9 +1370,12 @@ fn resolve_sources_with_flags(
 /// right now (+0x158 bit 2), sent as that action's own pad source to the title's buffer, combining
 /// simultaneous held keys cleanly (so W+S / A+D never cancel each other dead on release).
 ///
+/// Returns `true` when the key was routed through native GameInput `PadState.buttons`
+/// ([`PAD_HELD_BUTTONS`]) and its raw keyboard event must NOT be forwarded to `BUFFER_HANDLER`.
+///
 /// # Safety
 /// On the title's thread, inside the keyboard's event broadcast.
-unsafe fn translate(me: &Relay, e: &Event) {
+unsafe fn translate(me: &Relay, e: &Event) -> bool {
     let key = e.source >> 8;
     let (play, menu) = {
         let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
@@ -1237,25 +1383,30 @@ unsafe fn translate(me: &Relay, e: &Event) {
             map.refresh();
         }
         let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else {
-            return;
+            return false;
         };
         (play.clone(), menu.clone())
     };
-    {
+    let alt_held = {
         let mut down = DOWN.lock().unwrap_or_else(|p| p.into_inner());
         match e.kind {
             7 if !down.contains(&key) => down.push(key),
             11 => down.retain(|&k| k != key),
             _ => {}
         }
-    }
+        down.contains(&0xa4)
+    };
     let base = IMAGE.load(Ordering::Relaxed);
     let wheel_now = IN_WHEEL.load(Ordering::Relaxed) || RADIAL_HUD.load(Ordering::Relaxed);
     let in_menu = in_menu_now(base) && !wheel_now;
+    // Don't open the weapon wheel on Alt+Tab window switching.
+    if e.kind == 7 && key == 0x09 && alt_held && !in_menu {
+        return false;
+    }
     // In play the arrow keys are the stand-in pad's d-pad ([`arrows_are_dpad`]);
     // one pressed in a menu is still released below.
     if e.kind == 7 && !in_menu && arrows_are_dpad() && ARROWS.contains(&key) {
-        return;
+        return false;
     }
     // In play only the play actions; in a menu the menu actions first.
     let actions: Vec<u32> = if in_menu {
@@ -1307,7 +1458,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     }
                 }
             }
-            return;
+            return false;
         }
         if actions.first().copied() == Some(WALK_HOLD) {
             if matches!(e.kind, 7 | 11) {
@@ -1319,57 +1470,76 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     }
                 }
             }
-            return;
+            return false;
         }
     }
+    static SAID: AtomicU64 = AtomicU64::new(0);
     match e.kind {
         7 => {
             if held.iter().any(|h| h.key == key) {
-                return;
+                return false;
             }
             let in_wheel = IN_WHEEL.load(Ordering::Relaxed) || RADIAL_HUD.load(Ordering::Relaxed);
-            // While a radial wheel is open, R -> console X (0x3007) and F -> console Y
-            // (0x3004) with direct pad fallback so scripted wheel prompts (including
-            // the tutorial pill cutscene, #840) and wheel actions never drop (PR #123).
-            let wheel_override: Option<(&[u32], u32)> = if in_wheel {
-                const WHEEL_X: [u32; 6] = [
-                    joaat("INPUT_FRONTEND_X"),
-                    joaat("INPUT_FRONTEND_RLEFT"),
-                    joaat("INPUT_SCRIPT_RLEFT"),
-                    joaat("INPUT_CONTEXT_X"),
-                    joaat("INPUT_GAME_MENU_OPTION"),
-                    joaat("INPUT_MAP_MENU_OPTION"),
-                ];
-                const WHEEL_Y: [u32; 4] = [
-                    joaat("INPUT_FRONTEND_Y"),
-                    joaat("INPUT_FRONTEND_RUP"),
-                    joaat("INPUT_SCRIPT_RUP"),
-                    joaat("INPUT_CONTEXT_Y"),
-                ];
-                match key {
-                    0x52 => Some((&WHEEL_X, 0x3007)),
-                    0x46 => Some((&WHEEL_Y, 0x3004)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let (resolved, fallback) = if let Some((ids, direct)) = wheel_override {
-                match resolve_active_sources(base, ids) {
-                    Some(hit) => (Some(hit), false),
-                    None => (Some((0, vec![(direct, false, 1.0)])), true),
-                }
-            } else {
-                match resolve_active_sources(base, &actions) {
-                    Some(hit) => (Some(hit), false),
-                    None if in_menu => {
-                        let fb = menu_fallback_actions(&menu);
-                        (resolve_sources_with_flags(base, &fb, 8), true)
+            // While a radial wheel is open, route wheel buttons (Q -> RB inventory panel
+            // switch, R -> X, F -> Y, Space -> A, Backspace -> B) through native GameInput
+            // `PadState.buttons` so both `INPUT_SYS` and `CPad` see them cleanly and no
+            // trailing keyboard event flips `LAST_ACTIVE_SOURCE` away from gamepad.
+            if in_wheel
+                && !in_menu
+                && let Some(bit) = wheel_pad_button(key)
+            {
+                let is_wheel_opener = WHEEL_HOLD
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some_and(|(wk, _, _)| wk == key);
+                if !is_wheel_opener {
+                    drop(held);
+                    press_pad_button(key, bit);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
+                        tracing::info!(
+                            target: "keyboard_events",
+                            key = format_args!("{key:#x}"),
+                            pad_button = format_args!("{bit:#x}"),
+                            "radial wheel key routed via native pad button"
+                        );
                     }
-                    None => (None, false),
+                    return true;
                 }
+            }
+            let (resolved, fallback) = match resolve_active_sources(base, &actions) {
+                Some(hit) => (Some(hit), false),
+                None if in_menu => {
+                    let fb = menu_fallback_actions(&menu);
+                    (resolve_sources_with_flags(base, &fb, 8), true)
+                }
+                None => (None, false),
             };
             if let Some((id, sources)) = resolved {
+                // Route weapon-wheel hold (`INPUT_OPEN_WHEEL_MENU`, source `0x3008` LB)
+                // through native GameInput `PadState.buttons` (`LEFT_SHOULDER`) rather than
+                // injecting `0x3008` + raw `0x0900` into `BUFFER_HANDLER`: `BroadcastPadEvents`
+                // emits the identical `0x3008` event AND `CPad` sees `LB` held/released in sync
+                // with `WheelStick` while `LAST_ACTIVE_SOURCE` stays on gamepad across release.
+                if !in_menu
+                    && let Some(bit) = pad_button_for_wheel_open(id, &sources)
+                {
+                    drop(held);
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
+                    IN_WHEEL.store(true, Ordering::Relaxed);
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
+                    press_pad_button(key, bit);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
+                        tracing::info!(
+                            target: "keyboard_events",
+                            key = format_args!("{key:#x}"),
+                            action = format_args!("{id:#010x}"),
+                            pad_button = format_args!("{bit:#x}"),
+                            "wheel open key routed via native pad button"
+                        );
+                    }
+                    return true;
+                }
                 // (Also where walking is off: a wheel's key that opens it is
                 // play, `context`.)
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
@@ -1388,11 +1558,11 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
                 apply_press_many(&mut held, key, &sources, in_menu, send);
-                static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, fallback, "key sent as its active action's pad source");
                 }
             }
+            false
         }
         11 => {
             {
@@ -1403,8 +1573,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 }
             }
             apply_release(&mut held, key, send);
+            drop(held);
+            release_pad_button(key)
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -2201,5 +2373,81 @@ mod tests {
         assert!(find_play(0x81).contains(&joaat("INPUT_SNIPER_ZOOM_IN_ONLY")));
         assert!(find_play(0x82).contains(&joaat("INPUT_SNIPER_ZOOM_OUT_ONLY")));
         assert!(find_play(0xa1).contains(&joaat("INPUT_SPRINT")));
+        assert_eq!(find_play(b'Q' as u32)[0], joaat("INPUT_SELECT_NEXT_WHEEL"));
+    }
+
+    #[test]
+    fn radial_wheel_pad_button_mappings_match_prompts_and_open_action() {
+        assert_eq!(wheel_pad_button(b'Q' as u32), Some(PAD_BTN_RB));
+        assert_eq!(wheel_pad_button(b'R' as u32), Some(PAD_BTN_X));
+        assert_eq!(wheel_pad_button(b'F' as u32), Some(PAD_BTN_Y));
+        assert_eq!(wheel_pad_button(0x20), Some(PAD_BTN_A));
+        assert_eq!(wheel_pad_button(0x08), Some(PAD_BTN_B));
+        assert_eq!(wheel_pad_button(0x09), None);
+        assert_eq!(wheel_pad_button(b'W' as u32), None);
+
+        assert_eq!(
+            pad_button_for_wheel_open(OPEN_WHEEL_ACTION, &[(0x3008, false, 1.0)]),
+            Some(PAD_BTN_LB)
+        );
+        // Vehicle Tab action or non-LB binding stays on the normal relay path.
+        assert_eq!(
+            pad_button_for_wheel_open(joaat("INPUT_VEH_SELECT_NEXT_WEAPON"), &[(0x3007, false, 1.0)]),
+            None
+        );
+        assert_eq!(
+            pad_button_for_wheel_open(OPEN_WHEEL_ACTION, &[(0x3004, false, 1.0)]),
+            None
+        );
+        assert_eq!(
+            pad_button_for_wheel_open(OPEN_WHEEL_ACTION, &[(0x3008, true, 1.0)]),
+            None
+        );
+    }
+
+    #[test]
+    fn pad_routed_wheel_buttons_sync_suppress_release_and_preserve_quick_taps() {
+        clear_pad_buttons();
+        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        RADIAL_HUD.store(false, Ordering::Relaxed);
+        IN_WHEEL.store(false, Ordering::Relaxed);
+
+        // Hold Tab -> LB stays active while 0x09 is down.
+        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((0x09, std::time::Instant::now(), std::time::Duration::ZERO));
+        IN_WHEEL.store(true, Ordering::Relaxed);
+        press_pad_button(0x09, PAD_BTN_LB);
+        assert_eq!(sync_pad_buttons(&[0x09]), PAD_BTN_LB);
+        assert_eq!(sync_pad_buttons(&[0x09]), PAD_BTN_LB);
+
+        // HUD opens; pressing Q adds RB alongside LB.
+        set_radial_hud(true);
+        press_pad_button(b'Q' as u32, PAD_BTN_RB);
+        assert_eq!(sync_pad_buttons(&[0x09, b'Q']), PAD_BTN_LB | PAD_BTN_RB);
+
+        // Releasing Q before relay runs drops RB on poll, while relay release still suppresses
+        // raw keyboard forwarding once and returns false thereafter.
+        assert_eq!(sync_pad_buttons(&[0x09]), PAD_BTN_LB);
+        assert!(release_pad_button(b'Q' as u32));
+        assert!(!release_pad_button(b'Q' as u32));
+
+        // Releasing Tab drops LB immediately on poll while keeping IN_WHEEL true until HUD closes.
+        assert_eq!(sync_pad_buttons(&[]), 0);
+        assert!(IN_WHEEL.load(Ordering::Relaxed));
+        assert!(WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()).is_none());
+        assert!(release_pad_button(0x09));
+        assert!(!release_pad_button(0x09));
+
+        // When hud_quick_select closes, set_radial_hud(false) immediately clears IN_WHEEL.
+        set_radial_hud(false);
+        assert!(!IN_WHEEL.load(Ordering::Relaxed));
+
+        // Quick-tap: press + release before the next 8 ms poll still delivers one rising edge.
+        press_pad_button(b'Q' as u32, PAD_BTN_RB);
+        assert!(release_pad_button(b'Q' as u32));
+        assert_eq!(sync_pad_buttons(&[]), PAD_BTN_RB);
+        assert_eq!(sync_pad_buttons(&[]), 0);
+
+        clear_pad_buttons();
     }
 }

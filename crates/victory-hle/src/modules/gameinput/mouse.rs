@@ -301,20 +301,24 @@ impl WheelStick {
     }
 
     pub(super) fn step(&mut self, (dx, dy): (i32, i32), sensitivity: f32) -> (f32, f32) {
-        let scale = sensitivity.max(0.2) / Self::RADIUS;
-        self.x += (dx as f32) * scale;
-        self.y -= (dy as f32) * scale;
-        let len = self.x.hypot(self.y);
-        if len > 1.0 {
-            self.x /= len;
-            self.y /= len;
+        if dx != 0 || dy != 0 {
+            let scale = sensitivity.max(0.2) / Self::RADIUS;
+            self.x += (dx as f32) * scale;
+            self.y -= (dy as f32) * scale;
+            let len = self.x.hypot(self.y);
+            if len > 1.0 {
+                self.x /= len;
+                self.y /= len;
+            }
         }
+        let len = self.x.hypot(self.y);
         if len < Self::DEAD_ZONE {
             (0.0, 0.0)
         } else {
-            let t = ((len - Self::DEAD_ZONE) / (1.0 - Self::DEAD_ZONE)).clamp(0.0, 1.0);
+            let clamped = len.min(1.0);
+            let t = ((clamped - Self::DEAD_ZONE) / (1.0 - Self::DEAD_ZONE)).clamp(0.0, 1.0);
             let mag = Self::OUT_MIN + (1.0 - Self::OUT_MIN) * t;
-            let k = mag / len.min(1.0);
+            let k = mag / len;
             (
                 (self.x * k).clamp(-1.0, 1.0),
                 (self.y * k).clamp(-1.0, 1.0),
@@ -1308,6 +1312,13 @@ mod tests {
         assert!(rx >= 0.45 && ry.abs() < 1e-5, "got ({rx}, {ry})");
         // Holding still keeps the selected wedge active.
         assert_eq!(ws.step((0, 0), 1.0), (rx, ry));
+        // Diagonal deflection past unit circle stays bit-exact across idle polls (no 1-ULP drift).
+        let (dx, dy) = ws.step((100, -100), 1.0);
+        for _ in 0..8 {
+            let (nx, ny) = ws.step((0, 0), 1.0);
+            assert_eq!(nx.to_bits(), dx.to_bits());
+            assert_eq!(ny.to_bits(), dy.to_bits());
+        }
     }
 
     #[test]
