@@ -4750,6 +4750,13 @@ fn host_texture_in(
         texture = None;
     }
     if let Some(t) = &texture {
+        // Committed and reserved sampled textures bypass `pool::texture_with_growth`
+        // (e.g. >32 MiB streamed textures, castable sampled textures, sparse/reserved
+        // resources, or pool fallbacks), so they also need UTCL2 publication deferral
+        // while submissions begun before their VA/PTE allocation may still run.
+        if reserved || d.flags & (TARGET | DEPTH | UNORDERED | DENY_SHADER_RESOURCE) == 0 {
+            crate::pool::made_now(t);
+        }
         crate::host::name(t, || {
             format!(
                 "texture {}x{} f{} flags {:#x}",
@@ -7966,5 +7973,50 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(mips3.note_direct_at(0, 50, 49));
         assert_eq!(mips3.landed_at(49), Some(1));
         assert_eq!(mips3.landed_at(50), Some(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn committed_and_reserved_sampled_textures_register_as_fresh_unlike_targets() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let sampled_desc = ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28, // R8G8B8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let (committed, _, _, _) =
+            host_texture_in(&sampled_desc, 0, std::ptr::null(), false, true, false, &[])
+                .expect("committed sampled texture");
+        assert!(
+            crate::pool::fresh(&committed),
+            "committed sampled texture must register via pool::made_now for UTCL2 deferral"
+        );
+
+        let (reserved, _, _, _) =
+            host_texture_in(&sampled_desc, 0, std::ptr::null(), true, true, false, &[])
+                .expect("reserved sampled texture");
+        assert!(
+            crate::pool::fresh(&reserved),
+            "reserved sampled texture must register via pool::made_now for UTCL2 deferral"
+        );
+
+        let target_desc = ResourceDesc { flags: 1 /* TARGET */, ..sampled_desc };
+        let (target, _, _, _) =
+            host_texture_in(&target_desc, 0, std::ptr::null(), false, true, false, &[])
+                .expect("committed render target");
+        assert!(
+            !crate::pool::fresh(&target),
+            "render targets must not defer descriptor publication"
+        );
     }
 }

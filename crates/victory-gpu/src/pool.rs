@@ -1704,7 +1704,7 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
         .any(|r| r.0 == raw)
 }
 
-fn made_now(texture: &ID3D12Resource) {
+pub(crate) fn made_now(texture: &ID3D12Resource) {
     let now = now();
     let raw = texture.as_raw() as usize;
     {
@@ -2808,5 +2808,62 @@ void main() {
             .try_take_existing(1 << 20, 64 << 10, 0, ripe_zero_ahead, true, &mut dropped)
             .expect("grow == true falls back to unripe block when no ripe block fits");
         assert_eq!(p3.block, unripe_idx);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn made_now_records_fresh_and_unseen_tracking() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let hp = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &hp,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+                .expect("committed texture");
+        }
+        let tex = tex.unwrap();
+        let raw = tex.as_raw() as usize;
+        made_now(&tex);
+        assert!(fresh(&tex));
+        assert!(
+            UNSEEN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&raw),
+            "made_now must record texture in UNSEEN"
+        );
+        let finished = crate::host::submissions().1;
+        let future = finished.saturating_add(4);
+        note_unseen_for_test(&tex, future);
+        assert_eq!(begun_before(&tex), Some(future));
+        clear_unseen_for_test(&tex);
+        assert_eq!(begun_before(&tex), None);
     }
 }
