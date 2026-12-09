@@ -5678,6 +5678,27 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
     - **Stability & parity:** **`0` hangs / `0` exceptions / `0` kernel amdgpu errors (`CLEAN_KERNEL`) / `0` refused PSOs / `0` dropped draws / `0` hardware RT parity losses across `67,845,035` BLAS lookups**; spotless `2560×1440` `screenshot.png`; clean exit with zero leftover processes or scopes.
   - **What the expectation got slightly wrong:** One single streaming spike reached `longest_ms = 472.4 ms` (`lowest = 12.2 fps`, vs `212.8 ms` / `22.5 fps` prior), though tail percentiles improved (`p95`, `p99`, `1% low`, `0.1% low`, `>50ms`, and `>100ms` all beat `68be7e3`) and `vram_gb` peaked at `19.3 GB` vs `18.0 GB` (still steady at `17.6–18.4 GB` across checkpoints).
 
+## 2026-12-09 — Keyboard & Mouse Support Integration (`feat/kbm-support`, `73cdd87..6492886`)
+
+- **Scope & goal:** Integrate the strongest KB/M support across open PRs (`#9`, `#123`, `#179`, `#448`, `#500`, `#736`, `#882`), `larp-xmem` (`b7ed1d3`), and issue `#931` onto `main` (`5588a21`) with zero shader or Mesa changes (`RADV_BUILD_ID` and pipeline cache untouched).
+- **What changed (9 commits `73cdd87..6492886`):**
+  1. **`callhook` (`73cdd87`):** Ported register-saving entry and call-site hooks to `victory-loader` (`crates/victory-loader/src/callhook.rs`).
+  2. **Direct 1:1 mouse camera, map mouse, vehicle auto-center, and presenter routing (`7db0438`, `961702b`):** Added `mousehook` (build 1.0.2.1 `look_pull` direct 1:1 camera + `hud_quick_select` radial wheel detection, `VICTORY_MOUSE_CAMERA=direct|stick`), `mapmouse` (`VICTORY_MAP_MOUSE=on|wheel|off`), `vehicle` ECS seat/weapon/auto-center tracking (`VICTORY_VEH_CAMERA=free|auto|game`, `F8` live cycle, `VICTORY_LMB_MELEE`, `VICTORY_ADS_SENS`), `gameinput::taps` rising-edge latch for 8 ms polling, and presenter window-message routing through `victory-hle`.
+  3. **Native keys & action fixes (`157b132`, `498a395`):** Fixed unipolar trigger sign (`bound_axis_value`), aircraft/helicopter detection via `vehicle::seat()`, radial wheel deadzone floor, and full `native-keys.default.txt` bindings; addressed `#931` so `VICTORY_KBM_PC=1` keeps native KB/M active instead of silently downgrading to legacy static pad mapping while preserving `#889` Pass-2 (`+0x158` bit `0x8`) menu modal handling.
+  4. **PC keycap & PlayStation button prompts (`12a34fb`, `ba68f8b`):** Added DirectStorage GFx prompt redraw (`VICTORY_PROMPTS=xbox|keyboard|playstation|auto`, `crates/victory-formats/src/gfx.rs`, `crates/victory-hle/src/modules/gameinput/prompts.rs`) with compact PC keycap layout fitting within the title's `28,148`-byte stream (`27,932` bytes).
+  5. **Docs & UI (`1cf8ef5`):** Documented all KB/M switches in `README.md`, `docs/CONTROLS.md`, `run.conf.default`, `F1` menu, and Xmemlauncher `settings_catalog.py`.
+  6. **Radial wheel native pad routing (`6492886`):** Disassembly of `game_scarlett_master.exe` (`0x140323930` `BroadcastPadEvents`, `0x1405390a0` `CPad_update`, `0x142232ad0` `SetLastActiveSource`) and live `VICTORY_DEBUG_PAD=1` trace (`play-20261209-120103.log`) showed `Tab` wheel hold/release injected only into `BUFFER_HANDLER` left `PadState.buttons == 0x0` and followed release with raw `{0x0900}`, while `Q` fell through to `INPUT_CONTEXT_SECONDARY` (`0x3003`). Routed weapon-wheel hold (`Tab`/`Mouse4` → `LB`) and in-wheel buttons (`Q`/`R`/`F`/`Space`/`Backspace` → `RB`/`X`/`Y`/`A`/`B`, matching `prompts.rs`) through `GameInput` `PadState.buttons` (`sync_pad_buttons` with `PAD_PENDING_TAPS` quick-tap latching and raw-event suppression in `relay`), routed scroll wheel (`RT`/`LT`) and Arrow keys (`arrows_dpad`) inside the wheel, suppressed `F13`/`F14` and unarmed `LMB→X` inside the wheel, eliminated `WheelStick` idle 1-ULP drift, guarded `Alt+Tab`, and populated `mousehook::HUD_BASE` even under `VICTORY_MOUSE_CAMERA=stick`.
+- **Skipped:** Legacy PR `#9` / `#179` / `#736` static-only overrides superseded by native KB/M + `larp-xmem` hooks, and any shader/Mesa changes.
+- **Offline verification (`0` new warnings, `0` shader/pipeline rewarm):**
+  - `victory-loader` (Wine): **108 passed / 0 failed**.
+  - `victory-hle` (Wine): **253 passed / exact 5 known failed**.
+  - `launcher/tests` (rebased onto `origin/main` `5588a21`): **73 passed / 0 failed**.
+  - Release `victory.exe` built cleanly (`victory.source` = `efa78b69977cb3f2`).
+- **Live playtests (RX 7900 XT, manual playtests, `VICTORY_PROMPTS=keyboard`):**
+  - `play-20261209-120103.log` (`4a56e19`): confirmed PC keycaps (`27,932` B), mouse camera, and wheel slot highlighting worked, and exposed the `Tab` release equip bug + `Q` → D-pad Left bug fixed in `6492886`.
+  - `play-20261209-130201.log` & `play-20261209-132026.log` (`1f20869` / `6492886`): user confirmed all weapon wheel slots highlight and equip on `Tab` release (initial spawn north pistol non-equip was confirmed to be an in-game no-firing zone), `Q` switches panels (`RB`), `LMB`/`RMB`/scroll cycle sub-slots, PC keycaps and mouse camera work cleanly; approved merge into `main` and `test`.
+
+
 
 
 
