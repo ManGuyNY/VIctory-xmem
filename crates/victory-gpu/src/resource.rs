@@ -2436,7 +2436,7 @@ fn env_percent(name: &str) -> Option<u64> {
 
 #[cfg(windows)]
 fn room_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
-    room_percent_for_mode(override_pct, budget, crate::hwrt::requested())
+    room_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
 }
 
 #[cfg(windows)]
@@ -2454,7 +2454,7 @@ fn room_percent_for_mode(override_pct: Option<u64>, budget: u64, hwrt: bool) -> 
 
 #[cfg(windows)]
 fn room_cap_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
-    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::requested())
+    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
 }
 
 #[cfg(windows)]

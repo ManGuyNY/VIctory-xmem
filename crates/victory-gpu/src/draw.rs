@@ -5625,7 +5625,7 @@ impl State {
                 self.sent.forget(true, param);
             }
         }
-        if crate::hwrt::requested()
+        if crate::hwrt::rt_active()
             && let Some(s) = p.stages.first()
         {
             crate::hwrt::note_dispatch(&s.translated().ray_queries);
@@ -7368,7 +7368,7 @@ impl State {
         // (The title's traversal programs run indirect too: counted as a
         // direct dispatch is.)
         if kind == DISPATCH
-            && crate::hwrt::requested()
+            && crate::hwrt::rt_active()
             && let Some(s) = p.stages.first()
         {
             crate::hwrt::note_dispatch(&s.translated().ray_queries);

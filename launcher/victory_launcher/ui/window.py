@@ -537,8 +537,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if wrote:
             if edits.get("VICTORY_HDR") == "1":
                 self.toast("Saved run.conf — warning: HDR is currently broken and prevents the game from booting.")
-            elif edits.get("VICTORY_HW_RT") == "1":
-                self.toast("Saved Hardware RT — run Translate Shaders & Warm Pipelines on Play & Status.")
+            elif "VICTORY_HW_RT" in edits:
+                mode_label = "Software RT fallback" if edits.get("VICTORY_HW_RT") == "0" else "Hardware RT"
+                self.toast(f"Saved {mode_label} — check Setup & Readiness on Play & Status if shaders/warm are needed.")
             else:
                 self.toast("Saved changes to run.conf.")
         else:

@@ -130,6 +130,11 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Hardware ray tracing (DXR 1.1) is the default RT path; VICTORY_HW_RT=0 falls
+# back to software RT, and GPUs lacking DXR 1.1 fall back automatically inside victory.exe.
+if [ "${VICTORY_HW_RT:-1}" != 0 ]; then
+  export VICTORY_HW_RT=1
+fi
 # VICTORY_DSP_DUMP=1: the audio DSP's impulse responses go to local/dsp.
 if [ "${VICTORY_DSP_DUMP:-}" = 1 ]; then mkdir -p "$root/local/dsp"; export VICTORY_DSP_DUMP=$(win "$root/local/dsp"); fi
 # RADV keeps its command buffers and push-data uploads in system memory

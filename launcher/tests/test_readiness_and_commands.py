@@ -613,6 +613,26 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             assert back_std.cache.active_folder is not None
             self.assertEqual(back_std.cache.active_folder.key_hash, "1111111111111111")
 
+            # 6. When run.conf.default sets VICTORY_HW_RT=1 (new default), an unset or blank
+            #    run.conf automatically resolves HWRT mode, while explicit VICTORY_HW_RT=0
+            #    selects the software-RT fallback cleanly.
+            (repo / "run.conf.default").write_text(
+                "VICTORY_HW_RT=1\nVICTORY_HW_RT_LIFT=1\nVICTORY_HDR=\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HW_RT=\n", encoding="utf-8")
+            default_hwrt_doc = RunConfDocument.load(repo)
+            default_hwrt_rep = inspect_readiness(repo, default_hwrt_doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(default_hwrt_rep.hwrt_enabled)
+            self.assertFalse(default_hwrt_rep.shaders_stale)
+            self.assertFalse(default_hwrt_rep.warm_stale)
+
+            default_hwrt_doc.save_changes({"VICTORY_HW_RT": "0"})
+            fallback_doc = RunConfDocument.load(repo)
+            fallback_rep = inspect_readiness(repo, fallback_doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(fallback_rep.hwrt_enabled)
+            self.assertEqual(fallback_rep.missing_prepare_steps, [])
+
     def test_hdr_enabled_adds_broken_warning_without_adding_prepare_step(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
