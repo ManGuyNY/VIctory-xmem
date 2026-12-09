@@ -2003,10 +2003,14 @@ enum RefitRefused {
     VertexCount = 2,
     /// Anything else of the layout.
     Layout = 3,
+    /// The source has not been built yet in translation order (avoiding
+    /// `PERFORM_UPDATE` against a zero-initialized buffer, which hangs RADV's
+    /// `update.comp` parent walk).
+    Unbuilt = 4,
 }
 
 /// Updates built in full, by [`RefitRefused`].
-static REBUILT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static REBUILT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 // ---------------------------------------------------------------------------
 // Structures the title built over
@@ -3717,6 +3721,25 @@ fn refit_refused(built_flags: i32, built_keys: &[GeomKey], flags: i32, keys: &[G
     Some(if but_for_vertex_count { RefitRefused::VertexCount } else { RefitRefused::Layout })
 }
 
+/// Checks whether a planned refit source (`HostAs::built`) is actually built
+/// with `ALLOW_UPDATE` and matching flags/layout before emitting
+/// `PERFORM_UPDATE`. Returning `Some(why)` falls back to a safe full build.
+fn check_refit_source(
+    built: Option<&(i32, Vec<GeomKey>)>,
+    src_flags: i32,
+    geom_keys: &[GeomKey],
+) -> Option<RefitRefused> {
+    match built {
+        Some((flags, keys)) => {
+            if *flags & FLAG_ALLOW_UPDATE == 0 {
+                return Some(RefitRefused::Flags);
+            }
+            refit_refused(*flags, keys, src_flags, geom_keys)
+        }
+        None => Some(RefitRefused::Unbuilt),
+    }
+}
+
 /// `topology`: the title's index buffer of each geometry ([`GeomKey`]).
 fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u64]) -> Vec<GeomKey> {
     geoms
@@ -3916,6 +3939,10 @@ struct BatchOut {
     tickets: Vec<(u64, Arc<Ticket>)>,
     // Pending readbacks within one bounded wave group; emptied before batch return.
     wave_size_storage: Vec<(ID3D12Resource, ID3D12Resource, u64, u64, u64)>,
+    /// Whether this batch recorded any GPU compute/build work on the host list.
+    ran_work: bool,
+    /// Whether this batch recorded any GPU buffer-readback copy on the host list.
+    ran_copy: bool,
 }
 
 fn batch_wave_sizes() -> bool {
@@ -6568,11 +6595,13 @@ pub(crate) fn report_line(frames: f64) {
     let r = |why: RefitRefused| REBUILT[why as usize].load(Ordering::Relaxed);
     tracing::info!(
         "hardware RT updates built in full, not refit, as translated: source built with other flags {}, with another \
-         number of geometries {}, with another vertex count given only {}, with another layout otherwise {}",
+         number of geometries {}, with another vertex count given only {}, with another layout otherwise {}, source \
+         not yet built {}",
         r(RefitRefused::Flags),
         r(RefitRefused::Geometries),
         r(RefitRefused::VertexCount),
         r(RefitRefused::Layout),
+        r(RefitRefused::Unbuilt),
     );
     let o = |i: usize| BUILT_OVER[i].load(Ordering::Relaxed);
     tracing::info!(
@@ -8803,6 +8832,7 @@ impl HwRtManager {
         // One UAV barrier ends every build of the wave.
         // SAFETY: an open list.
         unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        out.ran_work = true;
         STATS[11].fetch_add(1, Ordering::Relaxed);
         // All builds in this wave have ended. Their size slots are
         // independent: contiguous slots can share a postbuild query and copy.
@@ -8891,6 +8921,9 @@ impl HwRtManager {
                 ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
             };
             out.events.push(Event::Set { va: r.dest_va, placed });
+        }
+        if !batch_sizes && !sized[wave_start..].is_empty() {
+            out.ran_copy = true;
         }
         Self::record_wave_postbuild_sizes::<true, true>(&l, &mut sized[wave_start..], batch_sizes, !batch_sizes);
         if batch_sizes {
@@ -9154,6 +9187,7 @@ impl HwRtManager {
     fn flush_wave_size_readbacks(l: &ID3D12GraphicsCommandList4, out: &mut BatchOut) {
         let sized = &mut out.wave_size_storage;
         if sized.is_empty() { return; }
+        out.ran_copy = true;
         let key = |slot: &(ID3D12Resource, ID3D12Resource, u64, u64, u64)| {
             (slot.0.as_raw() as usize, slot.1.as_raw() as usize, slot.2, slot.3)
         };
@@ -9296,12 +9330,9 @@ impl HwRtManager {
             // (always right). One that matches here is checked in the card's
             // order (`Event::Reads`).
             let refit = pb.refit.filter(|(src, src_flags)| {
-                let why = src
-                    .built
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .and_then(|(flags, keys)| refit_refused(*flags, keys, *src_flags, &geom_keys));
+                let guard = src.built.lock().unwrap_or_else(|e| e.into_inner());
+                let why = check_refit_source(guard.as_ref(), *src_flags, &geom_keys);
+                drop(guard);
                 if let Some(why) = why {
                     REBUILT[why as usize].fetch_add(1, Ordering::Relaxed);
                 }
@@ -9440,7 +9471,15 @@ impl HwRtManager {
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas> = Vec::with_capacity(builds.len().min(64));
-        let mut out = BatchOut { seq, events: Vec::new(), tickets: Vec::new(), wave_size_storage: Vec::new() };
+        let mut synced_inputs = false;
+        let mut out = BatchOut {
+            seq,
+            events: Vec::new(),
+            tickets: Vec::new(),
+            wave_size_storage: Vec::new(),
+            ran_work: false,
+            ran_copy: false,
+        };
 
         for p in builds {
             let b = &p.req;
@@ -9466,7 +9505,16 @@ impl HwRtManager {
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
                         let work = if own.own.is_some() { &mut own } else { &mut work };
-                        match self.prepare_triangles(list, bound, b, g, &mut stage, work, was_update_req) {
+                        match self.prepare_triangles(
+                            list,
+                            bound,
+                            &mut synced_inputs,
+                            b,
+                            g,
+                            &mut stage,
+                            work,
+                            was_update_req,
+                        ) {
                             Ok((desc, staged)) => {
                                 how.push(Some(staged));
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
@@ -9547,7 +9595,8 @@ impl HwRtManager {
         }
         self.flush_blas_batch(list, &mut stage, &mut prepared, &mut work, &mut out);
         // (A ticket is of a build, which left its event.)
-        let BatchOut { events, tickets, .. } = out;
+        let BatchOut { events, tickets, mut ran_work, mut ran_copy, .. } = out;
+        ran_work |= synced_inputs;
         if !events.is_empty() {
             // (`VICTORY_HW_RT_REUSE`: the header of each structure written,
             // as the title's builder left it here.)
@@ -9573,12 +9622,18 @@ impl HwRtManager {
                 })
                 .collect();
             let heads = self.head_tickets(list, &writes);
+            if !heads.is_empty() {
+                ran_copy = true;
+            }
             list.defer_host(move || {
                 if let Some(mgr) = manager() {
                     mgr.apply_events(seq, &events, &tickets);
                     mgr.heads_step(&heads);
                 }
             });
+        }
+        if ran_work || ran_copy {
+            note_hwrt_work(list, ran_copy);
         }
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -9633,6 +9688,7 @@ impl HwRtManager {
         &self,
         list: &HostList,
         bound: &mut bool,
+        synced_inputs: &mut bool,
         b: &OwnedBuild,
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
@@ -9863,6 +9919,7 @@ impl HwRtManager {
                 let dst = self.work(list, work, u64::from(tris) * 12).ok_or("indices: no build memory")?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index copy, {tris} triangles, {given_vc} vertices"));
+                ensure_inputs_synced(list, synced_inputs);
                 self.sanitize(list, &self.clamp_ib_pso, host_ib, dst, tris, given_vc, u32::from(isize == 4));
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
@@ -9879,6 +9936,7 @@ impl HwRtManager {
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
+            ensure_inputs_synced(list, synced_inputs);
             self.sanitize(list, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
@@ -10110,6 +10168,7 @@ impl HwRtManager {
         STATS[2].fetch_add(1, Ordering::Relaxed);
         // The card's counts (the remap's and `SANITIZE_HLSL`'s), copied back
         // at every TLAS build for the report line.
+        let mut ran_copy = false;
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ref rb, _)) = pool.stats_rb {
             list.keep(&pool.stats);
@@ -10128,6 +10187,7 @@ impl HwRtManager {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
             }
+            ran_copy = true;
         }
         drop(pool);
         // `VICTORY_HW_RT_NAMED`: the marks copied back too, about once a
@@ -10155,6 +10215,7 @@ impl HwRtManager {
                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     )]);
                 }
+                ran_copy = true;
                 list.defer_host(|| {
                     if let Some(mgr) = manager() {
                         mgr.marks_sent();
@@ -10162,6 +10223,7 @@ impl HwRtManager {
                 });
             }
         }
+        note_hwrt_work(list, ran_copy);
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -10302,6 +10364,7 @@ impl HwRtManager {
         // builder left it here.)
         let heads =
             if dest.kind == AsKind::Blas { self.head_tickets(list, &[(dest_va, dest.serial, src_va, 0)]) } else { Vec::new() };
+        note_hwrt_work(list, ticket.is_some() || !heads.is_empty());
         let (dest, src) = (dest.clone(), src.clone());
         list.defer_host(move || {
             if let Some(mgr) = manager() {
@@ -10314,6 +10377,29 @@ impl HwRtManager {
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+}
+
+/// Synchronizes earlier skinning or compute writes on `list` once before the
+/// first `SANITIZE_HLSL` dispatch of a BLAS batch reads title geometry buffers.
+fn ensure_inputs_synced(list: &HostList, synced_inputs: &mut bool) {
+    if !*synced_inputs {
+        if let Some(l) = list4(list) {
+            // SAFETY: an open list; earlier skinning or compute writes to the
+            // inputs must finish before `SANITIZE_HLSL` reads them.
+            unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        }
+        *synced_inputs = true;
+    }
+}
+
+/// Tells `list`'s barrier tracker about host-side hardware RT compute/build
+/// and buffer-readback copy commands recorded directly on the native D3D12
+/// list (outside title `Dispatch`/`CopyBufferRegion` hooks).
+fn note_hwrt_work(list: &HostList, ran_copy: bool) {
+    list.ran_buf_only(crate::waits::COMPUTE);
+    if ran_copy {
+        list.ran_buf_copy();
+    }
 }
 
 /// Synchronizes prior acceleration structure builds/copies before
@@ -14468,6 +14554,395 @@ mod tests {
                     "use_enhanced={use_enhanced} round {r}: CopyRTAS(CLONE) produced dst size {dst_sz} != src size {src_sz} (PFP read stale copy_dispatch_size before header.comp finished)"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn refit_refuses_unbuilt_source_and_non_updatable_flags() {
+        let keys = vec![GeomKey::Triangles {
+            flags: 1,
+            has_transform: false,
+            index_format: DXGI_FORMAT_R16_UINT.0,
+            vertex_format: DXGI_FORMAT_R32G32B32_FLOAT.0,
+            index_count: 12,
+            vertex_count: 8,
+            index_buffer: 0x2000,
+        }];
+        let allow_update = FLAG_ALLOW_UPDATE | 4;
+
+        // Unbuilt source (`built == None`) MUST be refused so `flush_blas_waves`
+        // falls back to a full build instead of emitting `PERFORM_UPDATE`
+        // against a zeroed buffer (which hangs RADV `update.comp`).
+        assert_eq!(check_refit_source(None, allow_update, &keys), Some(RefitRefused::Unbuilt));
+
+        // Built without `ALLOW_UPDATE` is also refused even if `src_flags` matched.
+        let no_update = (4, keys.clone());
+        assert_eq!(check_refit_source(Some(&no_update), 4, &keys), Some(RefitRefused::Flags));
+
+        // Matching built `ALLOW_UPDATE` source allows refit.
+        let built = (allow_update, keys.clone());
+        assert_eq!(check_refit_source(Some(&built), allow_update, &keys), None);
+
+        // Mismatched flags, geometry count, vertex count, and layout map cleanly.
+        assert_eq!(check_refit_source(Some(&built), allow_update | 8, &keys), Some(RefitRefused::Flags));
+        assert_eq!(check_refit_source(Some(&built), allow_update, &[]), Some(RefitRefused::Geometries));
+        let mut wider = keys.clone();
+        if let GeomKey::Triangles { vertex_count, .. } = &mut wider[0] {
+            *vertex_count = 16;
+        }
+        assert_eq!(check_refit_source(Some(&built), allow_update, &wider), Some(RefitRefused::VertexCount));
+        let mut other = keys.clone();
+        if let GeomKey::Triangles { index_count, .. } = &mut other[0] {
+            *index_count = 24;
+        }
+        assert_eq!(check_refit_source(Some(&built), allow_update, &other), Some(RefitRefused::Layout));
+    }
+
+    #[test]
+    fn note_hwrt_work_updates_host_list_compute_and_copy_state() {
+        let Some(host) = host() else {
+            return;
+        };
+        let list = host.new_list().expect("list");
+        // Fresh lists start conservatively marked dirty (31, 31) until a
+        // barrier drains them; simulate a title barrier having just cleared
+        // the list right before our HWRT op runs.
+        list.waited_all();
+        assert_eq!(list.since_wait(), (0, 0));
+        assert!(!list.had_copies());
+        assert!(!list.had_rb_copies());
+        assert!(!list.rb_dirty());
+        assert_eq!(list.since_tex_wait_for(crate::waits::SHADERS), 0);
+
+        note_hwrt_work(&list, false);
+        assert_eq!(list.since_wait(), (crate::waits::COMPUTE, crate::waits::COMPUTE));
+        assert!(!list.had_copies());
+        assert!(!list.had_rb_copies());
+        assert!(!list.rb_dirty());
+        assert_eq!(list.since_tex_wait_for(crate::waits::SHADERS), 0);
+
+        note_hwrt_work(&list, true);
+        let expected = crate::waits::COMPUTE | crate::waits::COPIES;
+        assert_eq!(list.since_wait(), (expected, expected));
+        assert!(list.had_copies());
+        assert!(!list.had_rb_copies());
+        assert!(!list.rb_dirty());
+        assert_eq!(list.since_tex_wait_for(crate::waits::SHADERS), 0);
+    }
+
+    /// Verifies that same-list compute skinning writes into a title vertex
+    /// buffer are synchronized by `ensure_inputs_synced` before
+    /// `SANITIZE_HLSL::copy_vb` reads them and builds a BLAS, never reading
+    /// stale poisoned NaN values.
+    #[test]
+    fn same_list_skinning_write_before_sanitize_is_visible() {
+        let Some(host) = host() else {
+            return;
+        };
+        if !supported(&host.device) {
+            return;
+        }
+        let Ok(device5) = host.device.cast::<ID3D12Device5>() else {
+            return;
+        };
+        const SKIN_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
+cbuffer Params : register(b0) { uint count; uint round; };
+RWByteAddressBuffer g_out : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void skin(uint3 tid : SV_DispatchThreadID) {
+    uint v = tid.x;
+    if (v >= count) return;
+    uint tri = v / 3;
+    uint corner = v % 3;
+    float acc = float(tri + round);
+    [loop]
+    for (uint i = 0; i < 64; ++i) {
+        acc = frac(acc * 1.0001 + 0.001);
+    }
+    float x = float(tri) + (corner == 1 ? 1.0 : 0.0);
+    float y = (corner == 2 ? 1.0 : 0.0);
+    g_out.Store3(v * 12, asuint(float3(x, y, acc)));
+}
+"#;
+        let skin_code = crate::host::compile(SKIN_HLSL, s!("skin"), s!("cs_5_1")).expect("skin cs");
+        let skin_root: ID3D12RootSignature =
+            unsafe { host.device.CreateRootSignature(0, &skin_code) }.expect("skin rs");
+        let skin_pso = root_pipeline(&host.device, &skin_code, &skin_root).expect("skin pso");
+
+        let copy_code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1")).expect("copy_vb cs");
+        let sanitize_root: ID3D12RootSignature =
+            unsafe { host.device.CreateRootSignature(0, &copy_code) }.expect("sanitize rs");
+        let copy_vb_pso = root_pipeline(&host.device, &copy_code, &sanitize_root).expect("copy_vb pso");
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE,
+                        size: u64,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .expect("buffer")
+            };
+            out.unwrap()
+        };
+
+        const TRIS: u32 = 4096;
+        const VERTS: u32 = TRIS * 3;
+        const ROUNDS: usize = 16;
+        let vb_bytes = u64::from(VERTS) * 12;
+
+        let nan_upload = make_buf(
+            D3D12_HEAP_TYPE_UPLOAD,
+            vb_bytes,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            nan_upload.Map(0, None, Some(&mut ptr)).unwrap();
+            std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (VERTS * 3) as usize).fill(NAN_BITS);
+            nan_upload.Unmap(0, None);
+        }
+        let zero_upload = make_buf(
+            D3D12_HEAP_TYPE_UPLOAD,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+        );
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            zero_upload.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, 256);
+            zero_upload.Unmap(0, None);
+        }
+
+        let src_vb = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            vb_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let dst_vb = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            vb_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let counts_gpu = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            256,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let counts_rb = make_buf(
+            D3D12_HEAP_TYPE_READBACK,
+            256,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let sizes_gpu = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            (ROUNDS * 8) as u64,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let sizes_rb = make_buf(
+            D3D12_HEAP_TYPE_READBACK,
+            (ROUNDS * 8) as u64,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+
+        let src_va = unsafe { src_vb.GetGPUVirtualAddress() };
+        let dst_va = unsafe { dst_vb.GetGPUVirtualAddress() };
+        let counts_va = unsafe { counts_gpu.GetGPUVirtualAddress() };
+        let sizes_va = unsafe { sizes_gpu.GetGPUVirtualAddress() };
+
+        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_UNKNOWN,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 0,
+                    VertexCount: VERTS,
+                    IndexBuffer: 0,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: dst_va,
+                        StrideInBytes: 12,
+                    },
+                },
+            },
+        };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: &geom,
+            },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe { device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let res_bytes = (info.ResultDataMaxSizeInBytes.max(256) + 255) & !255;
+        let scratch_bytes = (info.ScratchDataSizeInBytes.max(256) + 255) & !255;
+        let blas_dst = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            res_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        );
+        let scratch = make_buf(
+            D3D12_HEAP_TYPE_DEFAULT,
+            scratch_bytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let blas_va = unsafe { blas_dst.GetGPUVirtualAddress() };
+        let scratch_va = unsafe { scratch.GetGPUVirtualAddress() };
+
+        let list = host.new_list().expect("list");
+        let l4: ID3D12GraphicsCommandList4 = list.list.cast().expect("list4");
+        let [gx, gy] = groups_of(VERTS);
+        unsafe {
+            l4.CopyBufferRegion(&counts_gpu, 0, &zero_upload, 0, 256);
+            l4.ResourceBarrier(&[crate::host::transition(
+                &counts_gpu,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        for r in 0..ROUNDS {
+            let skin_params = [VERTS, r as u32];
+            let san_params = [VERTS, 12u32, 0u32, 3u32, gx];
+            let mut synced = false;
+            unsafe {
+                // Poison source VB with NaNs, then run compute skinning on the same list.
+                l4.CopyBufferRegion(&src_vb, 0, &nan_upload, 0, vb_bytes);
+                l4.ResourceBarrier(&[crate::host::transition(
+                    &src_vb,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                l4.SetComputeRootSignature(&skin_root);
+                l4.SetPipelineState(&skin_pso);
+                l4.SetComputeRoot32BitConstants(0, 2, skin_params.as_ptr().cast(), 0);
+                l4.SetComputeRootUnorderedAccessView(1, src_va);
+                l4.Dispatch(VERTS.div_ceil(64), 1, 1);
+
+                // Pre-sanitize barrier (the fix under test) before `SANITIZE_HLSL::copy_vb`.
+                ensure_inputs_synced(&list, &mut synced);
+                assert!(synced);
+                ensure_inputs_synced(&list, &mut synced);
+
+                l4.SetComputeRootSignature(&sanitize_root);
+                l4.SetPipelineState(&copy_vb_pso);
+                l4.SetComputeRoot32BitConstants(0, 5, san_params.as_ptr().cast(), 0);
+                l4.SetComputeRootShaderResourceView(1, src_va);
+                l4.SetComputeRootUnorderedAccessView(2, dst_va);
+                l4.SetComputeRootUnorderedAccessView(3, counts_va);
+                l4.Dispatch(gx, gy, 1);
+
+                l4.ResourceBarrier(&[
+                    crate::host::transition(
+                        &dst_vb,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    ),
+                    uav_barrier(),
+                ]);
+                l4.BuildRaytracingAccelerationStructure(
+                    &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: blas_va,
+                        Inputs: inputs,
+                        SourceAccelerationStructureData: 0,
+                        ScratchAccelerationStructureData: scratch_va,
+                    },
+                    None,
+                );
+                l4.ResourceBarrier(&[uav_barrier()]);
+                l4.EmitRaytracingAccelerationStructurePostbuildInfo(
+                    &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: sizes_va + (r * 8) as u64,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    },
+                    &[blas_va],
+                );
+                l4.ResourceBarrier(&[
+                    uav_barrier(),
+                    crate::host::transition(
+                        &dst_vb,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ),
+                    crate::host::transition(
+                        &src_vb,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ),
+                ]);
+            }
+        }
+        unsafe {
+            l4.ResourceBarrier(&[
+                crate::host::transition(
+                    &counts_gpu,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+                crate::host::transition(
+                    &sizes_gpu,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ),
+            ]);
+            l4.CopyBufferRegion(&counts_rb, 0, &counts_gpu, 0, 20);
+            l4.CopyBufferRegion(&sizes_rb, 0, &sizes_gpu, 0, (ROUNDS * 8) as u64);
+        }
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+
+        let mut counts = [0u32; 5];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            counts_rb.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(ptr.cast::<u32>(), counts.as_mut_ptr(), 5);
+            counts_rb.Unmap(0, None);
+        }
+        assert_eq!(
+            counts, [0, 0, 0, 0, 0],
+            "copy_vb saw poisoned NaN/Inf/Far vertices from same-list skinning write: {counts:?}"
+        );
+
+        let mut sizes = [0u64; ROUNDS];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            sizes_rb.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(ptr.cast::<u64>(), sizes.as_mut_ptr(), ROUNDS);
+            sizes_rb.Unmap(0, None);
+        }
+        for (r, &sz) in sizes.iter().enumerate() {
+            assert!(sz > 0, "round {r}: BLAS compacted size must be > 0");
         }
     }
 }
