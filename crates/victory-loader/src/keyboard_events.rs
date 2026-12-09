@@ -1539,8 +1539,60 @@ unsafe fn hook_activation(base: usize) {
     tracing::info!(target: "keyboard_events", binds = BINDS.get().map_or(0, Vec::len), "keyboard bindings go in at each action activation");
 }
 
-/// Starts the subscriber thread when `VICTORY_KEYBOARD_EVENTS` is `1` or `log`.
+fn parse_truthy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_falsy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Resolves whether native KB/M mode (`VICTORY_NATIVE_INPUT`) is enabled.
+/// Explicit `VICTORY_NATIVE_INPUT` wins; when unset/empty, enabling
+/// `VICTORY_KBM_PC` opts into the static PC controller mapping instead of
+/// silently keeping native mode active (#878).
+pub fn native_input_enabled(native_env: Option<&str>, kbm_pc_env: Option<&str>) -> bool {
+    if let Some(raw) = native_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return !parse_falsy(raw);
+    }
+    !kbm_pc_env.is_some_and(parse_truthy)
+}
+
+/// Whether native KB/M mode is active for this process.
+pub fn native_input() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        native_input_enabled(
+            std::env::var("VICTORY_NATIVE_INPUT").ok().as_deref(),
+            std::env::var("VICTORY_KBM_PC").ok().as_deref(),
+        )
+    })
+}
+
+/// Returns `Some(forward)` when `keyboard_events` should start, or `None` when disabled.
+fn should_start_events(native: bool, events_env: Option<&str>) -> Option<bool> {
+    match events_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => None,
+        Some("log") => Some(false),
+        Some("1") => Some(true),
+        _ => native.then_some(true),
+    }
+}
+
+/// Starts the subscriber thread when native KB/M mode or `VICTORY_KEYBOARD_EVENTS` (`1` / `log`) is active.
 pub fn start(base: usize) {
+    let Some(forward) = should_start_events(
+        native_input(),
+        std::env::var("VICTORY_KEYBOARD_EVENTS").ok().as_deref(),
+    ) else {
+        return;
+    };
     IMAGE.store(base, Ordering::Relaxed);
     if let Ok(spec) = std::env::var("VICTORY_KEY_ACTIONS") {
         let entries = parse_key_actions(&spec);
@@ -1570,11 +1622,6 @@ pub fn start(base: usize) {
             unsafe { hook_activation(base) };
         }
     }
-    let forward = match std::env::var("VICTORY_KEYBOARD_EVENTS").as_deref() {
-        Ok("0") => return,
-        Ok("log") => false,
-        _ => true,
-    };
     let spawned = std::thread::Builder::new().name("keyboard events".into()).spawn(move || {
         let read = |at: usize| -> usize {
             // SAFETY: pointer-sized words of the mapped image or of title objects it points at.
@@ -1950,5 +1997,28 @@ mod tests {
         assert!(!valid_action_slot(base + 4 * 0x160, base, 4));
         assert!(!valid_action_slot(base + 4, base, 4));
         assert!(!valid_action_slot(base, base, 0));
+    }
+
+    #[test]
+    fn native_input_and_keyboard_events_precedence() {
+        // Default: native mode on.
+        assert!(native_input_enabled(None, None));
+        assert!(native_input_enabled(Some(""), Some("0")));
+        // VICTORY_KBM_PC=1 opts out of native mode unless VICTORY_NATIVE_INPUT=1 overrides.
+        assert!(!native_input_enabled(None, Some("1")));
+        assert!(!native_input_enabled(None, Some(" true ")));
+        assert!(native_input_enabled(Some("1"), Some("1")));
+        // Explicit VICTORY_NATIVE_INPUT=0/false disables native mode.
+        assert!(!native_input_enabled(Some("0"), None));
+        assert!(!native_input_enabled(Some(" false "), None));
+        assert!(!native_input_enabled(Some("off"), Some("0")));
+
+        // keyboard_events follows native_input unless VICTORY_KEYBOARD_EVENTS overrides.
+        assert_eq!(should_start_events(true, None), Some(true));
+        assert_eq!(should_start_events(false, None), None);
+        assert_eq!(should_start_events(true, Some("0")), None);
+        assert_eq!(should_start_events(false, Some("1")), Some(true));
+        assert_eq!(should_start_events(false, Some("log")), Some(false));
+        assert_eq!(should_start_events(true, Some("log")), Some(false));
     }
 }
