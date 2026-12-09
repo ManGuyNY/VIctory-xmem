@@ -452,7 +452,7 @@ pub fn run(
             victory_hle::mapmouse::install(image.base());
             victory_hle::vehicle::install(&hash, image.base());
         }
-        victory_gpu::on_presenter_message(Some(victory_hle::presenter_window_message));
+        victory_hle::install_presenter_window_handler();
     }
     // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
     // without it): the game's script tick hooked to take the player along.

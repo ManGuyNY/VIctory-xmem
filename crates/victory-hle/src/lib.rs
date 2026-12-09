@@ -17,7 +17,9 @@ mod image_watch;
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 #[cfg(windows)]
-pub use modules::gameinput::presenter_window_message;
+pub fn install_presenter_window_handler() {
+    victory_gpu::on_presenter_message(Some(modules::gameinput::presenter_window_message));
+}
 #[cfg(windows)]
 pub use victory_gpu::node_probe;
 
