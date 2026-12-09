@@ -8863,7 +8863,6 @@ impl HwRtManager {
         }
     }
 
-    #[inline]
     #[inline(always)]
     fn record_wave_postbuild_sizes<const FAST_SINGLE: bool, const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
