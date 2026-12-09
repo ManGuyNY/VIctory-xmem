@@ -640,6 +640,55 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertTrue(rep_gs.hdr_enabled)
             self.assertTrue(any(item.step_id == "disable_hdr" for item in rep_gs.items))
 
+    def test_portal_game_dir_rejected_and_mesa_inst_stamp_avoids_mtime_false_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "run.conf.default").write_text("VICTORY_FSR=\n", encoding="utf-8")
+            (repo / "patches").mkdir()
+            (repo / "patches" / "mesa.patch").write_bytes(b"mesa-patch")
+            (repo / "setup.sh").write_text(
+                'MESA=(https://example/mesa deadbeef)\nRADV_BUILD_ID=(abc12345 0000000000000000)\n',
+                encoding="utf-8",
+            )
+            # Sandbox-only /run/flatpak/doc/... path is always rejected (#950).
+            (repo / "run.conf").write_text("GAME=/run/flatpak/doc/deadbeef/game\n", encoding="utf-8")
+            doc_portal = RunConfDocument.load(repo)
+            rep_portal = inspect_readiness(repo, doc_portal, game_dir_valid=True)
+            self.assertFalse(rep_portal.game_dir_valid)
+
+            # Host-verified game_dir_valid=True overrides sandbox Path.is_file() miss.
+            (repo / "run.conf").write_text("GAME=/mnt/external/game\n", encoding="utf-8")
+            doc_host = RunConfDocument.load(repo)
+            rep_host = inspect_readiness(repo, doc_host, game_dir_valid=True)
+            self.assertTrue(rep_host.game_dir_valid)
+
+            # Mesa `.um-stamp` clears false staleness even when `meson install` preserved an older .so mtime.
+            mesa_git = repo / "deps" / "mesa" / ".git"
+            mesa_git.mkdir(parents=True)
+            mesa_inst = repo / "deps" / "mesa-inst"
+            icd_dir = mesa_inst / "share" / "vulkan" / "icd.d"
+            icd_dir.mkdir(parents=True)
+            custom_lib = mesa_inst / "custom-lib" / "libvulkan_radeon.so"
+            custom_lib.parent.mkdir(parents=True)
+            custom_lib.write_bytes(b"radv")
+            (icd_dir / "radeon_icd.x86_64.json").write_text(
+                json.dumps({"ICD": {"library_path": str(custom_lib)}}),
+                encoding="utf-8",
+            )
+            stamp = compute_patch_stamp(repo, "mesa", "deadbeef")
+            (mesa_git / "um-stamp").write_text(stamp + "\n", encoding="utf-8")
+            os.utime(custom_lib, (1_700_000_000, 1_700_000_000))
+            os.utime(mesa_git / "um-stamp", (1_700_000_500, 1_700_000_500))
+            # Without `.um-stamp`, mtime check flags stale.
+            rep_stale = inspect_readiness(repo, doc_host, game_dir_valid=True)
+            self.assertTrue(rep_stale.mesa_stale)
+            # With matching `deps/mesa-inst/.um-stamp`, Mesa is cleanly up to date.
+            (mesa_inst / ".um-stamp").write_text(stamp + "\n", encoding="utf-8")
+            rep_fresh = inspect_readiness(repo, doc_host, game_dir_valid=True)
+            self.assertFalse(rep_fresh.mesa_stale)
+
 
 if __name__ == "__main__":
     unittest.main()
