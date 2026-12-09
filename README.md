@@ -628,6 +628,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`: black bars on a screen that is not 16:9 |
 | `VICTORY_HDR=1` | HDR10 output: the game is told the display is HDR (`VICTORY_HDR_NITS`, 1000, is the peak brightness it is told) and presents PQ/BT.2020. Needs an HDR display and a surface that presents HDR (e.g. `gamescope --hdr-enabled`); without one the log says so and the frame goes out as SDR. Off by default; not tried on the test machine |
 | `VICTORY_KBM_PC=1` | PC-style keyboard and mouse layout (`VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`); see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_INPUT_TIMING=1` | Diagnostic: logs one bounded 1 s GameInput timing aggregate per second (poll/source/publish/callback/lock/backlog microseconds; no input values logged). Off by default |
 | `VICTORY_DUALSENSE=1` | DualSense on USB: light bar, adaptive triggers and haptics as the PS5 build sends them (`VICTORY_HAPTICS_GAIN_DB`, 8), with its notch on R2 in vehicles, its split of rumble between the motors and vibration per zone (`VICTORY_PAD_EFFECTS_LOG=1` logs each change of a trigger's effect) |
 | `VICTORY_DUALSHOCK=1` | DualShock 4: light bar colours |
 | `VICTORY_RUMBLE_GAIN=2` | Controller motor strength (0.5 to 8); `VICTORY_DUALSENSE_RUMBLE=0` leaves a Sony controller's motors alone |

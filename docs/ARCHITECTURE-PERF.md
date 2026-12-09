@@ -5537,6 +5537,22 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - **What the expectation got right / wrong:** Parity (`0` losses/errors), wave-size batching activity (`1,314` avoided queries + `1,314` avoided copies), unchanged VRAM/scratch (`18.0 GB` / `9.7 GB` Shared), and `~+0.28 ms` post-`d7aa251` OLS matched expectations; `1% / 0.1%` lows (`25.1 / 14.6`) came in slightly below the `26–27` estimate due to `6` `>100 ms` frames including one `193.5 ms` VRAM arena block allocation near `18 GB` (`0` clock gaps `> 1.4 s`, `worst-10% 5 s = 35.2` matched `#834`'s `35.1`).
 - **Verdict:** **MERGED** onto `main` after RX 7900 XT native DXR test + 6-min BuildWatch HWRT `downtown` verification and user approval; pushed to `origin main` and `fork main` (completing issue `#844`).
 
+## Community PR Batch — #897, #908, #912, #914, #916 (Merged onto `main`)
+
+- **Taken onto `main` (`68be7e3..0905b86`, all by `@tommiehansen`, with RX 7800 XT replay verification by `@delacor` on `#914`):**
+  - **PR #897 (`c8efb75`, `perf(shader)`):** Instruction-backed linear-probing `ExprTable` with Knuth backward-shift deletion and `Vec<u8>` instruction-indexed boolean `Facts` in `crates/victory-shader/src/emit/bitcode/opt.rs` (restoring #847 allocation/hashing wins while keeping current range analysis and RayQuery tracking; byte-identical output, faster CPU shader translation).
+  - **PR #908 (`aa30d8f`, `fix(bink)`):** Maps legacy `VICTORY_SKIP_BINK=1|all` to safe intro-only skipping (`Mode::Intro`) so broad skipping does not crash in-game videos (`#358` / `#346`), retaining `unsafe-nonlooping`/`unsafe-all` for diagnostics. Follow-up synced `VICTORY_SKIP_BINK` wording in `launcher/victory_launcher/core/settings_catalog.py`.
+  - **PR #912 (`4205ab9`, `fix(ui)`):** Automatically sets `VICTORY_UI_PLANE=3840x2160` via `tools/ui-plane-default.sh` during regular Series X 1440p play (`#887` map cursor alignment) while leaving explicit overrides (`VICTORY_UI_PLANE=0`), Series S, other resolutions, and fixed benchmark profiles unchanged; updated launcher recommendations, catalog, and tests.
+  - **PR #914 (`5f4faf2`, `fix(gpu)`):** Restores exact MSAA sample-mask coverage for eligible draws (fast-path bit-broadcast `Quad::Whole` check, static sample-mask PSO variants for uniform partial MSAA masks, and lazily translated `SV_Coverage` pixel shader variant via `USER_PIXEL_SAMPLES` for non-uniform partial masks, preserving SQC clamps and RayQuery/UAV/depth refusals).
+  - **PR #916 (`0905b86`, `feat(input)`):** Opt-in `VICTORY_INPUT_TIMING=1` 1 s bounded timing aggregates for GameInput polling, callbacks, lock waits, and history backlog (`#894`, no input values logged, zero lock nesting). Follow-up documented `VICTORY_INPUT_TIMING=1` in `README.md`.
+- **Offline verification on RX 7900 XT (`RADV NAVI31`, `0` release warnings):**
+  - `bash -n` clean; `tools/test-ui-plane-default.sh` **15/15 passed**; `launcher/tests` **69/69 passed**.
+  - `victory-shader` under Wine: **448 passed, 0 failed** (including `#897`'s `expr_table_*`/`expression_table_*` and `#914`'s `b9_sample_coverage_translated_exact` across 1x/2x/4x/8x MSAA on RX 7900 XT silicon).
+  - `victory-hle` under Wine: **182 passed, exact 5 known failed** (including `#908`'s `bink::tests::*` and `#916`'s 3 `gameinput::timing::tests::*`).
+  - `victory-gpu` under Wine: **570 passed, exact 6 known failed**; `victory.exe` built cleanly (`victory.source = ea2dc2bf2e18ba90`).
+  - Note: `#897` + `#914` touch `crates/victory-shader/src/`, updating `VICTORY_SHADER_SOURCE_HASH` (triggers shader re-translation + hard-linked PSO namespace refresh on `./run.sh shaders` + `./run.sh warm`).
+
+
 
 
 
