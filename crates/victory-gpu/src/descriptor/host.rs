@@ -4612,6 +4612,27 @@ impl HostHeap {
             .map_or(0, |key| key.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// Atomically reads the canonical 32-byte `T#` descriptor and clones its
+    /// backing `ID3D12Resource` under `self.made.lock(index)` so a concurrent
+    /// `rest` / `unmake` / `mirror` cannot retire the resource between reading
+    /// the descriptor words and retaining the resource on a command list.
+    pub(crate) fn read_tsharp_and_kept(
+        &self,
+        index: u32,
+        null_desc: [u32; 8],
+    ) -> ([u32; 8], Option<ID3D12Resource>) {
+        if index == 0 || index >= self.count {
+            return (null_desc, None);
+        }
+        let _made = self.made.lock(index);
+        let desc = crate::records::read_canon_desc_locked(index, null_desc);
+        let kept = self
+            .kept
+            .get(index as usize)
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        (desc, kept)
+    }
+
     pub(crate) fn stand_in(&self, to: u32, from: u32) -> bool {
         if to >= self.count || from >= self.count || self.sampler {
             return false;

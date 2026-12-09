@@ -3,7 +3,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -435,6 +435,13 @@ fn read_canon_desc(cslot: u32, null_desc: [u32; 8]) -> [u32; 8] {
     }
 }
 
+#[inline]
+pub(crate) fn read_canon_desc_locked(cslot: u32, null_desc: [u32; 8]) -> [u32; 8] {
+    read_canon_desc(cslot, null_desc)
+}
+
+static PROPAGATE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Propagates any canonical `T#` descriptors updated via `on_canon_descriptor_write`
 /// (texture upload flips, `refresh_texture`, `rest`, `unmake`, `stand_in`) into
 /// every live `heap_copy` `T#` mirror slot.
@@ -446,6 +453,7 @@ fn read_canon_desc(cslot: u32, null_desc: [u32; 8]) -> [u32; 8] {
 /// changed): scans only active 64-slot blocks marked in `HEAP_COPY_HAS_TEX`
 /// across worker threads.
 fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
+    let _lock = PROPAGATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !TSHARP_ANY_DIRTY.swap(false, AcqRel) {
         return;
     }
@@ -619,8 +627,27 @@ pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
     }
 }
 
+/// Flushes any canonical `T#` updates written after `round_dirty` (such as
+/// `descriptor::make_waiting()` texture uploads/evictions or async stream flips)
+/// into `heap_copy` before `ExecuteCommandLists`.
+pub(crate) fn flush_dirty_tsharps() {
+    if !victory_shader::emit::records_tsharp() || !TSHARP_ANY_DIRTY.load(Acquire) {
+        return;
+    }
+    crate::descriptor::title_view_heaps(|heap| {
+        let (start, count) = (heap.start, heap.count());
+        if count == 0 {
+            return;
+        }
+        if let Some(at) = existing_heap_copy(start, count) {
+            propagate_dirty_tsharps(at, count, &heap.named);
+        }
+    });
+}
+
 pub(crate) fn before_send() {
     crate::um::mirror_wanted();
+    flush_dirty_tsharps();
 }
 
 fn shard_of(key: u64) -> usize {
@@ -1923,9 +1950,19 @@ pub(crate) fn encode_slot(words: &mut [u32; 8], resolved: u32) {
 /// and pre-validating every slot into the card layout via an L1-resident chunk
 /// buffer before blasting to `to` (preserving ReBAR write-combining).
 ///
+/// Retains every canonical `T#` backing `ID3D12Resource` on `list` and touches
+/// each resolved canonical slot so `Canon::reclaim` and `HostHeap::keep` cannot
+/// retire a resource whose raw `T#` was snapshotted into the aside ring.
+///
 /// # Safety
 /// Both ranges are `bytes` long, a multiple of 32, and do not overlap.
-pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
+pub(crate) unsafe fn copy_resolved_slots(
+    list: &crate::host::HostList,
+    from: usize,
+    to: usize,
+    bytes: usize,
+) {
+    use windows::core::Interface;
     const CHUNK: usize = 64;
     let c = canon();
     let prevalidate = copy_wanted();
@@ -1949,6 +1986,7 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
     let mut tbuf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
     let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
     let tbuf_ptr = tbuf.as_mut_ptr().cast::<[u32; 8]>();
+    let mut last_kept = 0usize;
     let mut pos = 0usize;
     while pos < total {
         let batch = (total - pos).min(CHUNK);
@@ -1958,7 +1996,6 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
         unsafe { copy_slots(from + off, buf_ptr as usize, chunk_bytes) };
         // SAFETY: `copy_slots` just initialized `buf_ptr[..batch]`.
         let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, batch) };
-        let mut tmask = 0u64;
         for (k, slot_words) in slice.iter_mut().enumerate() {
             let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
             let is_pure_buf =
@@ -1968,6 +2005,9 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
             } else {
                 0
             };
+            if resolved != 0 {
+                c.touch(resolved);
+            }
             if tsharp
                 && resolved != 0
                 && c.host.quick_key(resolved) != key_of(head[1], head[2])
@@ -1987,29 +2027,31 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
-            if tsharp && !is_pure_buf {
-                let tdesc = read_canon_desc(slot_words[3], null_tsharp);
+            if tsharp {
+                let cslot = if is_pure_buf { 0 } else { slot_words[3] };
+                let tdesc = if cslot != 0 {
+                    let (desc, kept) = c.host.read_tsharp_and_kept(cslot, null_tsharp);
+                    if let Some(res) = kept {
+                        let raw = res.as_raw() as usize;
+                        if raw != last_kept {
+                            list.keep(&res);
+                            last_kept = raw;
+                        }
+                    }
+                    desc
+                } else {
+                    null_tsharp
+                };
                 // SAFETY: `k < batch <= CHUNK`.
                 unsafe { tbuf_ptr.add(k).write(tdesc) };
-                tmask |= 1u64 << k;
             }
         }
         // SAFETY: caller's bounds; `buf_ptr` does not overlap `to`.
         unsafe { copy_slots(buf_ptr as usize, to + off, chunk_bytes) };
-        if tmask != 0 {
+        if tsharp {
             let tdst = to + tsharp_byte_delta + off;
-            if batch < 64 && tmask == (1u64 << batch) - 1 || batch == 64 && tmask == u64::MAX {
-                // SAFETY: all `batch` entries of `tbuf_ptr` were written.
-                unsafe { copy_slots(tbuf_ptr as usize, tdst, chunk_bytes) };
-            } else {
-                let mut m = tmask;
-                while m != 0 {
-                    let k = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    // SAFETY: `tbuf_ptr[k]` was written when bit `k` was set.
-                    unsafe { write_slot_32(tdst + k * 32, &*tbuf_ptr.add(k)) };
-                }
-            }
+            // SAFETY: every `0..batch` entry of `tbuf_ptr` was written above.
+            unsafe { copy_slots(tbuf_ptr as usize, tdst, chunk_bytes) };
         }
         pos += batch;
     }
@@ -2019,14 +2061,20 @@ pub(crate) unsafe fn copy_resolved_slots(from: usize, to: usize, bytes: usize) {
 /// from `from` to `to`, hoisting context setup once per table and batching
 /// contiguous runs into single AVX write-combining bursts.
 ///
+/// Retains every canonical `T#` backing `ID3D12Resource` on `list` and touches
+/// each resolved canonical slot so snapshots in the UAV ring never outlive
+/// their backing resources.
+///
 /// # Safety
 /// Both `from` and `to` span `n * 32` valid bytes and do not overlap.
 pub(crate) unsafe fn copy_resolved_sparse_slots(
+    list: &crate::host::HostList,
     from: usize,
     to: usize,
     n: u32,
     slots: &[(u32, usize)],
 ) {
+    use windows::core::Interface;
     const CHUNK: usize = 64;
     let c = canon();
     let prevalidate = copy_wanted();
@@ -2050,6 +2098,7 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
     let mut tbuf = std::mem::MaybeUninit::<[[u32; 8]; CHUNK]>::uninit();
     let buf_ptr = buf.as_mut_ptr().cast::<[u32; 8]>();
     let tbuf_ptr = tbuf.as_mut_ptr().cast::<[u32; 8]>();
+    let mut last_kept = 0usize;
     let mut i = 0usize;
     while i < slots.len() {
         let first = slots[i].0;
@@ -2070,7 +2119,6 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
         unsafe { copy_slots(from + off, buf_ptr as usize, chunk_bytes) };
         // SAFETY: `copy_slots` just initialized `buf_ptr[..run]`.
         let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, run) };
-        let mut tmask = 0u64;
         for (k, slot_words) in slice.iter_mut().enumerate() {
             let head = [slot_words[0], slot_words[1], slot_words[2], slot_words[3]];
             let is_pure_buf =
@@ -2080,6 +2128,9 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
             } else {
                 0
             };
+            if resolved != 0 {
+                c.touch(resolved);
+            }
             if tsharp
                 && resolved != 0
                 && c.host.quick_key(resolved) != key_of(head[1], head[2])
@@ -2099,29 +2150,31 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
             } else if resolved != 0 {
                 slot_words[3] = (slot_words[3] & !SLOT) | (resolved & SLOT);
             }
-            if tsharp && !is_pure_buf {
-                let tdesc = read_canon_desc(slot_words[3], null_tsharp);
+            if tsharp {
+                let cslot = if is_pure_buf { 0 } else { slot_words[3] };
+                let tdesc = if cslot != 0 {
+                    let (desc, kept) = c.host.read_tsharp_and_kept(cslot, null_tsharp);
+                    if let Some(res) = kept {
+                        let raw = res.as_raw() as usize;
+                        if raw != last_kept {
+                            list.keep(&res);
+                            last_kept = raw;
+                        }
+                    }
+                    desc
+                } else {
+                    null_tsharp
+                };
                 // SAFETY: `k < run <= CHUNK`.
                 unsafe { tbuf_ptr.add(k).write(tdesc) };
-                tmask |= 1u64 << k;
             }
         }
         // SAFETY: `first + run <= n`; `buf_ptr` does not overlap `to`.
         unsafe { copy_slots(buf_ptr as usize, to + off, chunk_bytes) };
-        if tmask != 0 {
+        if tsharp {
             let tdst = to + tsharp_byte_delta + off;
-            if run < 64 && tmask == (1u64 << run) - 1 || run == 64 && tmask == u64::MAX {
-                // SAFETY: all `run` entries of `tbuf_ptr` were written.
-                unsafe { copy_slots(tbuf_ptr as usize, tdst, chunk_bytes) };
-            } else {
-                let mut m = tmask;
-                while m != 0 {
-                    let k = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    // SAFETY: `tbuf_ptr[k]` was written when bit `k` was set.
-                    unsafe { write_slot_32(tdst + k * 32, &*tbuf_ptr.add(k)) };
-                }
-            }
+            // SAFETY: every `0..run` entry of `tbuf_ptr` was written above.
+            unsafe { copy_slots(tbuf_ptr as usize, tdst, chunk_bytes) };
         }
         i += run;
     }
@@ -2453,44 +2506,255 @@ pub(crate) fn aside(bytes: usize) -> Option<usize> {
     }
 }
 
-static VSHARP_UAV_NEXT: AtomicU32 = AtomicU32::new(0);
-static VSHARP_ASIDE_NEXT: AtomicU32 = AtomicU32::new(0);
+const VSHARP_RING_SEGS: usize = 8;
 
-fn alloc_vsharp_ring(
-    next: &AtomicU32,
+#[derive(Clone, Copy)]
+struct VsharpRingSeg {
+    open_lap: u64,
+    ever_used: bool,
+    unsubmitted: u32,
+    last_fence: u64,
+    clearing: bool,
+}
+
+impl VsharpRingSeg {
+    const EMPTY: Self = Self {
+        open_lap: 0,
+        ever_used: false,
+        unsubmitted: 0,
+        last_fence: 0,
+        clearing: false,
+    };
+}
+
+struct VsharpRingState {
+    cursor: u32,
+    lap: u64,
+    segs: [VsharpRingSeg; VSHARP_RING_SEGS],
+}
+
+/// Fence-protected 8-segment ring allocator for `HostHeap`'s direct `V#`/`T#`
+/// snapshot rings (`VSHARP_UAV` and `VSHARP_ASIDE`).
+///
+/// Guarantees:
+/// - Never overwrites a segment still referenced by an unsubmitted command list
+///   (returns `None` instead of blocking to stay deadlock-free across recording
+///   threads).
+/// - Waits on `Host::fence` before reusing any segment whose submitted work has
+///   not yet completed on the GPU.
+/// - Zeroes `V#` words and fills `+TSHARP_DELTA` with `tsharp_null_desc()` once
+///   per wrapped segment so sparse snapshots (`copy_resolved_sparse_slots`) can
+///   never expose stale wrapped descriptors.
+struct VsharpRing {
     base: u32,
     cap: u32,
-    bytes: usize,
-) -> Option<(usize, u32)> {
-    let slots = bytes.div_ceil(32) as u32;
-    if slots == 0 || slots > cap / 4 {
-        return None;
+    state: Mutex<VsharpRingState>,
+    cv: Condvar,
+}
+
+impl VsharpRing {
+    const fn new(base: u32, cap: u32) -> Self {
+        Self {
+            base,
+            cap,
+            state: Mutex::new(VsharpRingState {
+                cursor: 0,
+                lap: 1,
+                segs: [VsharpRingSeg::EMPTY; VSHARP_RING_SEGS],
+            }),
+            cv: Condvar::new(),
+        }
     }
-    let c = canon();
-    loop {
-        let at = next.load(Relaxed);
-        let (from, to) = if at + slots > cap {
-            (0, slots)
-        } else {
-            (at, at + slots)
-        };
-        if next.compare_exchange(at, to, AcqRel, Relaxed).is_ok() {
-            let slot = base + from;
-            return Some((c.host.slot_cpu_ptr(slot), slot * 32));
+
+    fn alloc_with<FC, FW, FClr, FNote>(
+        &self,
+        slots: u32,
+        completed: FC,
+        wait: FW,
+        clear_seg: FClr,
+        mut note_list: FNote,
+    ) -> Option<u32>
+    where
+        FC: Fn() -> u64,
+        FW: Fn(u64) -> bool,
+        FClr: Fn(u32, u32),
+        FNote: FnMut(u8) -> u8,
+    {
+        if slots == 0 || slots > self.cap / 4 {
+            return None;
+        }
+        let seg_slots = self.cap / VSHARP_RING_SEGS as u32;
+        debug_assert!(seg_slots != 0 && self.cap.is_multiple_of(VSHARP_RING_SEGS as u32));
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (target_lap, from, to) = if st.cursor + slots <= self.cap {
+                (st.lap, st.cursor, st.cursor + slots)
+            } else {
+                (st.lap + 1, 0, slots)
+            };
+            let s_first = (from / seg_slots) as usize;
+            let s_last = ((to - 1) / seg_slots) as usize;
+
+            if (s_first..=s_last).any(|s| st.segs[s].open_lap < target_lap && st.segs[s].clearing) {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            if (s_first..=s_last)
+                .any(|s| st.segs[s].open_lap < target_lap && st.segs[s].unsubmitted > 0)
+            {
+                return None;
+            }
+            if let Some(s) = (s_first..=s_last).find(|&s| {
+                st.segs[s].open_lap < target_lap
+                    && (st.segs[s].last_fence > 0 || st.segs[s].ever_used)
+            }) {
+                let fence_seen = st.segs[s].last_fence;
+                let need_clear = st.segs[s].ever_used;
+                st.segs[s].clearing = true;
+                drop(st);
+
+                let ok = if fence_seen > 0 && completed() < fence_seen {
+                    wait(fence_seen)
+                } else {
+                    true
+                };
+                if ok && need_clear {
+                    clear_seg(self.base + s as u32 * seg_slots, seg_slots);
+                }
+
+                st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.segs[s].clearing = false;
+                if ok {
+                    if st.segs[s].last_fence == fence_seen {
+                        st.segs[s].last_fence = 0;
+                    }
+                    st.segs[s].ever_used = false;
+                }
+                self.cv.notify_all();
+                if !ok {
+                    return None;
+                }
+                continue;
+            }
+
+            st.lap = target_lap;
+            st.cursor = to;
+            let mut seg_mask = 0u8;
+            for s in s_first..=s_last {
+                st.segs[s].open_lap = target_lap;
+                st.segs[s].ever_used = true;
+                seg_mask |= 1u8 << s;
+            }
+            let mut newly_unsub = note_list(seg_mask);
+            while newly_unsub != 0 {
+                let s = newly_unsub.trailing_zeros() as usize;
+                newly_unsub &= newly_unsub - 1;
+                st.segs[s].unsubmitted += 1;
+            }
+            return Some(self.base + from);
+        }
+    }
+
+    fn mark_submitted(&self, all_mask: u8, unsub_mask: u8, fence: u64) {
+        if (all_mask | unsub_mask) == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = all_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            st.segs[s].last_fence = st.segs[s].last_fence.max(fence);
+        }
+        let mut u = unsub_mask;
+        while u != 0 {
+            let s = u.trailing_zeros() as usize;
+            u &= u - 1;
+            st.segs[s].unsubmitted = st.segs[s].unsubmitted.saturating_sub(1);
+        }
+    }
+
+    fn release_unsubmitted(&self, unsub_mask: u8) {
+        if unsub_mask == 0 {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut u = unsub_mask;
+        while u != 0 {
+            let s = u.trailing_zeros() as usize;
+            u &= u - 1;
+            st.segs[s].unsubmitted = st.segs[s].unsubmitted.saturating_sub(1);
         }
     }
 }
 
+static VSHARP_UAV_RING: VsharpRing = VsharpRing::new(
+    victory_shader::emit::VSHARP_UAV_BASE,
+    victory_shader::emit::VSHARP_UAV_SLOTS,
+);
+static VSHARP_ASIDE_RING: VsharpRing = VsharpRing::new(
+    victory_shader::emit::VSHARP_ASIDE_BASE,
+    victory_shader::emit::VSHARP_ASIDE_SLOTS,
+);
+
+/// Called by `host.rs` immediately after `queue.Signal(&host.fence, fence)`
+/// succeeds for every submitted `HostList` holding `VsharpRing` segments.
+pub(crate) fn on_list_vsharp_submitted(
+    uav_all: u8,
+    uav_unsub: u8,
+    aside_all: u8,
+    aside_unsub: u8,
+    fence: u64,
+) {
+    VSHARP_UAV_RING.mark_submitted(uav_all, uav_unsub, fence);
+    VSHARP_ASIDE_RING.mark_submitted(aside_all, aside_unsub, fence);
+}
+
+/// Called by `HostList::reset` / `Drop` when an unsubmitted command list is
+/// abandoned so its ring segments become recyclable.
+pub(crate) fn release_ring_unsubmitted(uav_unsub: u8, aside_unsub: u8) {
+    VSHARP_UAV_RING.release_unsubmitted(uav_unsub);
+    VSHARP_ASIDE_RING.release_unsubmitted(aside_unsub);
+}
+
+fn alloc_vsharp_ring(
+    ring: &VsharpRing,
+    is_uav: bool,
+    list: &crate::host::HostList,
+    bytes: usize,
+) -> Option<(usize, u32)> {
+    let slots = bytes.div_ceil(32) as u32;
+    let c = canon();
+    let tsharp = victory_shader::emit::records_tsharp();
+    let tsharp_byte_delta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+    let slot = ring.alloc_with(
+        slots,
+        crate::host::fence_completed,
+        crate::host::wait_fence,
+        |seg_start, seg_len| {
+            let ptr = c.host.slot_cpu_ptr(seg_start);
+            let seg_bytes = seg_len as usize * 32;
+            // SAFETY: `[seg_start .. seg_start + seg_len)` lies inside `HostHeap`'s
+            // V# ring region and has zero GPU or unsubmitted readers.
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, seg_bytes) };
+            if tsharp {
+                // SAFETY: parallel `+TSHARP_DELTA` mirror is mapped in `HostHeap`.
+                unsafe { fill_tsharp_null(ptr + tsharp_byte_delta, seg_bytes) };
+            }
+        },
+        |seg_mask| list.note_vsharp_ring(is_uav, seg_mask),
+    )?;
+    Some((c.host.slot_cpu_ptr(slot), slot * 32))
+}
+
 /// Allocates `bytes` of 32-byte descriptor table slots for `beside` (uncovered,
 /// CPU-only, or secondary-heap tables), returning `(cpu_ptr, shader_locator)`.
-pub(crate) fn aside_table(bytes: usize) -> Option<(usize, u32)> {
+pub(crate) fn aside_table(
+    list: &crate::host::HostList,
+    bytes: usize,
+) -> Option<(usize, u32)> {
     if victory_shader::emit::records_vsharp() {
-        return alloc_vsharp_ring(
-            &VSHARP_ASIDE_NEXT,
-            victory_shader::emit::VSHARP_ASIDE_BASE,
-            victory_shader::emit::VSHARP_ASIDE_SLOTS,
-            bytes,
-        );
+        return alloc_vsharp_ring(&VSHARP_ASIDE_RING, false, list, bytes);
     }
     let to = aside(bytes)?;
     Some((
@@ -2501,14 +2765,12 @@ pub(crate) fn aside_table(bytes: usize) -> Option<(usize, u32)> {
 
 /// Allocates `bytes` of 32-byte descriptor table slots for compute UAV
 /// snapshots (`beside_uav`), returning `(cpu_ptr, shader_locator)`.
-pub(crate) fn uav_aside_table(bytes: usize) -> Option<(usize, u32)> {
+pub(crate) fn uav_aside_table(
+    list: &crate::host::HostList,
+    bytes: usize,
+) -> Option<(usize, u32)> {
     if victory_shader::emit::records_vsharp() {
-        return alloc_vsharp_ring(
-            &VSHARP_UAV_NEXT,
-            victory_shader::emit::VSHARP_UAV_BASE,
-            victory_shader::emit::VSHARP_UAV_SLOTS,
-            bytes,
-        );
+        return alloc_vsharp_ring(&VSHARP_UAV_RING, true, list, bytes);
     }
     let to = uav_aside(bytes)?;
     Some((
@@ -2871,5 +3133,210 @@ mod tests {
         reset_tsharp_hints(c_over);
         assert_eq!(tsharp_slots()[c_inline as usize].hint_len.load(Acquire), 0);
         assert_eq!(tsharp_slots()[c_over as usize].hint_len.load(Acquire), 0);
+    }
+
+    #[test]
+    fn vsharp_ring_fences_wraparound_blocks_unsubmitted_and_clears_reused_segments() {
+        use std::cell::RefCell;
+
+        let ring = VsharpRing::new(1000, 64); // 8 segments × 8 slots
+        let completed = AtomicU64::new(0);
+        let waited: RefCell<Vec<u64>> = RefCell::new(Vec::new());
+        let cleared: RefCell<Vec<(u32, u32)>> = RefCell::new(Vec::new());
+
+        let mut list_a_unsub = 0u8;
+        let mut list_a_all = 0u8;
+        let mut list_b_unsub = 0u8;
+        let mut list_b_all = 0u8;
+
+        // 1. Multiple bumps inside the same open segment on lap 1 succeed with
+        //    zero clears and zero fence waits, even while `list_a` is unsubmitted.
+        let s0 = ring
+            .alloc_with(
+                4,
+                || completed.load(Acquire),
+                |f| {
+                    waited.borrow_mut().push(f);
+                    true
+                },
+                |b, n| cleared.borrow_mut().push((b, n)),
+                |m| {
+                    list_a_all |= m;
+                    let newly = m & !list_a_unsub;
+                    list_a_unsub |= m;
+                    newly
+                },
+            )
+            .unwrap();
+        assert_eq!(s0, 1000);
+        let s1 = ring
+            .alloc_with(
+                4,
+                || completed.load(Acquire),
+                |f| {
+                    waited.borrow_mut().push(f);
+                    true
+                },
+                |b, n| cleared.borrow_mut().push((b, n)),
+                |m| {
+                    list_a_all |= m;
+                    let newly = m & !list_a_unsub;
+                    list_a_unsub |= m;
+                    newly
+                },
+            )
+            .unwrap();
+        assert_eq!(s1, 1004);
+        assert_eq!(list_a_unsub, 0b0000_0001);
+        assert!(waited.borrow().is_empty());
+        assert!(cleared.borrow().is_empty());
+
+        // 2. Fill segments 1..7 with `list_b`, then try wrapping to segment 0
+        //    while `list_a` is still unsubmitted -> must refuse (`None`) cleanly.
+        for seg in 1..8u32 {
+            let got = ring
+                .alloc_with(
+                    8,
+                    || completed.load(Acquire),
+                    |_| true,
+                    |b, n| cleared.borrow_mut().push((b, n)),
+                    |m| {
+                        list_b_all |= m;
+                        let newly = m & !list_b_unsub;
+                        list_b_unsub |= m;
+                        newly
+                    },
+                )
+                .unwrap();
+            assert_eq!(got, 1000 + seg * 8);
+        }
+        assert!(cleared.borrow().is_empty());
+        let refused = ring.alloc_with(
+            4,
+            || completed.load(Acquire),
+            |f| {
+                waited.borrow_mut().push(f);
+                true
+            },
+            |b, n| cleared.borrow_mut().push((b, n)),
+            |m| m,
+        );
+        assert_eq!(refused, None, "must not overwrite unsubmitted segment 0");
+        assert!(waited.borrow().is_empty());
+
+        // 3. Submit `list_a` at fence 10, then re-submit closed `list_a` at fence 12
+        //    (`unsub_mask == 0` on second submit -> no underflow, fence advances to 12).
+        ring.mark_submitted(list_a_all, list_a_unsub, 10);
+        list_a_unsub = 0;
+        ring.mark_submitted(list_a_all, list_a_unsub, 12);
+
+        // 4. Wrapping into segment 0 now waits for fence 12, wipes segment 0, and succeeds.
+        let wrapped = ring
+            .alloc_with(
+                4,
+                || completed.load(Acquire),
+                |f| {
+                    waited.borrow_mut().push(f);
+                    completed.store(f, Release);
+                    true
+                },
+                |b, n| cleared.borrow_mut().push((b, n)),
+                |m| m,
+            )
+            .unwrap();
+        assert_eq!(wrapped, 1000);
+        assert_eq!(&*waited.borrow(), &[12]);
+        assert_eq!(&*cleared.borrow(), &[(1000, 8)]);
+
+        // 5. Abandon `list_b` without submission (`release_unsubmitted`): segment 1
+        //    has `last_fence == 0` but `ever_used == true`, so reusing segment 1
+        //    still wipes stale slots without waiting on any fence.
+        ring.release_unsubmitted(list_b_unsub);
+        waited.borrow_mut().clear();
+        cleared.borrow_mut().clear();
+        let _ = ring.alloc_with(4, || 12, |_| true, |_, _| {}, |_| 0).unwrap();
+        let reused_abandoned = ring
+            .alloc_with(
+                4,
+                || 12,
+                |f| {
+                    waited.borrow_mut().push(f);
+                    true
+                },
+                |b, n| cleared.borrow_mut().push((b, n)),
+                |_| 0,
+            )
+            .unwrap();
+        assert_eq!(reused_abandoned, 1008);
+        assert!(waited.borrow().is_empty());
+        assert_eq!(&*cleared.borrow(), &[(1008, 8)]);
+
+        // 6. Device-removed failure during fence wait returns `None` and clears `clearing`.
+        ring.mark_submitted(0b0000_0100, 0, 99);
+        let failed = ring.alloc_with(
+            8,
+            || 12,
+            |_| false,
+            |_, _| panic!("must not clear when wait failed"),
+            |_| 0,
+        );
+        // Cursor is at 12 (segment 1); an 8-slot alloc spans segments 1..2, hitting
+        // segment 2's fence 99 where `wait` returns `false`.
+        assert_eq!(failed, None);
+        // Subsequent allocation when fence 99 completes succeeds (not wedged in `clearing`).
+        let recovered = ring
+            .alloc_with(8, || 99, |_| true, |b, n| cleared.borrow_mut().push((b, n)), |_| 0)
+            .unwrap();
+        assert_eq!(recovered, 1012);
+        assert_eq!(&*cleared.borrow(), &[(1008, 8), (1016, 8)]);
+    }
+
+    #[test]
+    fn copy_resolved_null_fills_pure_buf_tsharp_and_read_tsharp_and_kept_locks_cleanly() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        if !victory_shader::emit::records_vsharp() || !victory_shader::emit::records_tsharp() {
+            return;
+        }
+        let c = canon();
+        let null_tsharp = crate::descriptor::host::tsharp_null_desc();
+        assert_eq!(c.host.read_tsharp_and_kept(0, null_tsharp), (null_tsharp, None));
+        let (to, _loc) = aside_table(&list, 64).expect("aside_table");
+        let tdelta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+        // Poison the `T#` mirror slots first so we prove `copy_resolved_slots`
+        // actively overwrites `is_pure_buf` slots with `null_tsharp`.
+        let poison = [0xDEAD_BEEFu32; 8];
+        unsafe {
+            write_slot_32(to + tdelta, &poison);
+            write_slot_32(to + tdelta + 32, &poison);
+        }
+        let src: [[u32; 8]; 2] = [
+            // Slot 0: pure buffer record (`BUFFER` set, `SLOT` bits 0).
+            [VIEW_TAG, 1, 1, BUFFER, 0, 0, 0, 0],
+            // Slot 1: empty / zero record.
+            [0; 8],
+        ];
+        unsafe { copy_resolved_slots(&list, src.as_ptr() as usize, to, 64) };
+        let got0 = unsafe { ((to + tdelta) as *const [u32; 8]).read() };
+        let got1 = unsafe { ((to + tdelta + 32) as *const [u32; 8]).read() };
+        assert_eq!(got0, null_tsharp, "pure buffer slot must overwrite stale T# with null");
+        assert_eq!(got1, null_tsharp, "empty slot must overwrite stale T# with null");
+        // Verify sparse copy also overwrites `is_pure_buf` slots with `null_tsharp`.
+        let (uav_to, _uav_loc) = uav_aside_table(&list, 64).expect("uav_aside_table");
+        unsafe { write_slot_32(uav_to + tdelta, &poison) };
+        unsafe { copy_resolved_sparse_slots(&list, src.as_ptr() as usize, uav_to, 2, &[(0, 0)]) };
+        let got_uav = unsafe { ((uav_to + tdelta) as *const [u32; 8]).read() };
+        assert_eq!(
+            got_uav, null_tsharp,
+            "sparse pure buffer slot must overwrite stale T# with null"
+        );
+        // Dropping/resetting an unsubmitted list cleanly releases ring unsub counts.
+        list.reset();
+        // `before_send` flushes dirty `T#`s cleanly even with no active heap copy.
+        before_send();
     }
 }

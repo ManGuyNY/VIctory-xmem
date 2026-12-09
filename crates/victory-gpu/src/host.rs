@@ -94,6 +94,8 @@ fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, 
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest D3D12 queue fence value actually signalled on `Host::fence`.
+static FENCE_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A retired object, dropped on whatever thread finishes the submission.
 #[allow(dead_code)]
@@ -437,6 +439,48 @@ pub(crate) fn submissions() -> (u64, u64) {
         STARTED.load(Ordering::Acquire),
         FINISHED.load(Ordering::Acquire),
     )
+}
+
+/// Highest D3D12 fence value signalled on `Host::fence` so far.
+pub(crate) fn fence_sent() -> u64 {
+    FENCE_SENT.load(Ordering::Acquire)
+}
+
+/// Current GPU-completed value of `Host::fence` (`u64::MAX` if no host device).
+pub(crate) fn fence_completed() -> u64 {
+    let Some(h) = host() else {
+        return u64::MAX;
+    };
+    // SAFETY: `h.fence` is a live D3D12 fence owned by the singleton `Host`.
+    unsafe { h.fence.GetCompletedValue() }
+}
+
+/// Blocks until `Host::fence` reaches `target` (which must already have been
+/// signalled, i.e. `target <= fence_sent()`). Returns `false` if the device
+/// was removed or the wait failed.
+pub(crate) fn wait_fence(target: u64) -> bool {
+    if target == 0 {
+        return true;
+    }
+    if target > fence_sent() {
+        return false;
+    }
+    let Some(h) = host() else {
+        return true;
+    };
+    // SAFETY: `h.fence` and `h.device` are live; passing a null `HANDLE`
+    // blocks the calling thread until `h.fence >= target`.
+    unsafe {
+        if h.fence.GetCompletedValue() >= target {
+            return true;
+        }
+        if h.device.GetDeviceRemovedReason().is_err() {
+            return false;
+        }
+        h.fence
+            .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE::default())
+            .is_ok()
+    }
 }
 
 /// Drops `object` once every submission begun by now, or in the line, has
@@ -1572,12 +1616,25 @@ pub(crate) struct HostList {
     had_indirect: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
     title_kind: std::sync::atomic::AtomicU8,
+    /// Bitmasks of `VsharpRing` segments (8 segments) referenced by this list's
+    /// current recording, and which of those bits still hold an unsubmitted
+    /// reference count in the ring (`cleared` once submitted, reset, or dropped).
+    uav_ring_segs: std::sync::atomic::AtomicU8,
+    uav_ring_unsub: std::sync::atomic::AtomicU8,
+    aside_ring_segs: std::sync::atomic::AtomicU8,
+    aside_ring_unsub: std::sync::atomic::AtomicU8,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.release_vsharp_rings();
+    }
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -4686,6 +4743,10 @@ impl Host {
                 had_indexed: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
+                uav_ring_segs: std::sync::atomic::AtomicU8::new(0),
+                uav_ring_unsub: std::sync::atomic::AtomicU8::new(0),
+                aside_ring_segs: std::sync::atomic::AtomicU8::new(0),
+                aside_ring_unsub: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5431,6 +5492,15 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            if signalled.is_ok() {
+                FENCE_SENT.fetch_max(*submitted, Ordering::Release);
+                for list in runs {
+                    let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
+                    if (ua | uu | aa | au) != 0 {
+                        crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             spans::sent();
             #[cfg(feature = "diagnostics")]
@@ -5483,10 +5553,18 @@ impl Host {
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
             self.card_sent();
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            let signalled = self.queue.Signal(&self.fence, *submitted);
+            if signalled.is_ok() {
+                FENCE_SENT.fetch_max(*submitted, Ordering::Release);
+                for list in runs {
+                    let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
+                    if (ua | uu | aa | au) != 0 {
+                        crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
+                    }
+                }
+            }
+            let waited =
+                signalled.and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -5898,6 +5976,7 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        self.release_vsharp_rings();
         crate::query::reset(self);
         self.arena_uses.store(false, Ordering::Release);
         self.ran.store(
@@ -7334,6 +7413,45 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Marks `seg_mask` on the UAV (`is_uav == true`) or aside (`is_uav == false`)
+    /// `VsharpRing` for this list's current recording, returning only the bits
+    /// that were newly added to the unsubmitted mask.
+    pub(crate) fn note_vsharp_ring(&self, is_uav: bool, seg_mask: u8) -> u8 {
+        if seg_mask == 0 {
+            return 0;
+        }
+        let (all, unsub) = if is_uav {
+            (&self.uav_ring_segs, &self.uav_ring_unsub)
+        } else {
+            (&self.aside_ring_segs, &self.aside_ring_unsub)
+        };
+        all.fetch_or(seg_mask, Ordering::AcqRel);
+        let prev = unsub.fetch_or(seg_mask, Ordering::AcqRel);
+        seg_mask & !prev
+    }
+
+    /// Returns `(uav_all, uav_unsub, aside_all, aside_unsub)` when this list is
+    /// submitted. `*_unsub` is cleared once (so re-executing a closed list does
+    /// not double-decrement `unsubmitted`), while `*_all` stays set until
+    /// `reset()` / `Drop` so re-execution still bumps `last_fence`.
+    fn take_vsharp_rings_submitted(&self) -> (u8, u8, u8, u8) {
+        let ua = self.uav_ring_segs.load(Ordering::Acquire);
+        let uu = self.uav_ring_unsub.swap(0, Ordering::AcqRel);
+        let aa = self.aside_ring_segs.load(Ordering::Acquire);
+        let au = self.aside_ring_unsub.swap(0, Ordering::AcqRel);
+        (ua, uu, aa, au)
+    }
+
+    fn release_vsharp_rings(&self) {
+        let uu = self.uav_ring_unsub.swap(0, Ordering::AcqRel);
+        self.uav_ring_segs.store(0, Ordering::Release);
+        let au = self.aside_ring_unsub.swap(0, Ordering::AcqRel);
+        self.aside_ring_segs.store(0, Ordering::Release);
+        if (uu | au) != 0 {
+            crate::records::release_ring_unsubmitted(uu, au);
         }
     }
 
