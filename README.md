@@ -400,6 +400,14 @@ it. If you would rather not post logs in public, send the file in a private mess
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
 | Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
 
+### Try the descriptor compatibility path
+
+If the game still stutters once pipelines are ready, try **Compatibility** under **Game Settings →
+Performance & Memory → Direct GPU Descriptors**. From a terminal, use `./run.sh play VICTORY_RECORDS_VSHARP=0`.
+This uses fallback buffer and texture descriptors. After restarting, let pipeline preparation finish and
+compare the same scene. Select **Default (Auto)** or remove the override from `run.conf` to restore automatic
+driver selection.
+
 If you are stuck, open an [issue](https://github.com/lobomfz/VIctory-xmem/issues) and attach the diagnostic report
 (or that log file), or send it privately to the maintainers on Fluxer. The next section says what else to include.
 
@@ -589,7 +597,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_TEXTURE_KEEP=line` | Idle texture copies are let go by the room line instead of at a fixed 80/86/92 %. Needed with a room line under 80. Off by default |
 | `VICTORY_LATE_MOST=<n>` | Host lists in flight before a submission waits for them (512; 64 to 1024) |
 | `VICTORY_PRESENT_PACE=0` | On by default. Paces each non-framegen `Present` against the prior presented frame's GPU landing (after submitting the current frame's copy list) to prevent back-to-back 2x frame-time combs while keeping the GPU fed |
-| `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
+| `VICTORY_SKIP_BINK=1` | Legacy alias for intro-only skipping (`all` also falls back to intro-only). Broad skipping can crash in-game videos (#358); prefer `VICTORY_SKIP_INTRO=1`. Off by default |
 | `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_MESH_ONE_DIM=0` | Indirect mesh records with a zero second or third count run no group, as before (beaches shaded black). By default they run as their first count alone |
@@ -607,7 +615,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0; `run.sh` then sets `VICTORY_LSFG_V1_BRIDGE=1`, which gives the game's Vulkan device the surface and swap chain extensions that version looks for). Off by default |
 | `VICTORY_MENU=0` | No settings menu on `F1`. Its rows, descriptions and defaults come from `run.conf.default`; it edits `run.conf`. In it, `F10` saves and restarts the game |
-| `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through) |
+| `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through modes, `F3+Arrows` moves corner, `F3+ +/-/0` resizes, `F3+R` resets rolling lows/hitches) |
 | `VICTORY_LOG=info` | Log level: `info`, `warn`, `error`, `off` |
 | `VERBOSE=1` | Wine, vkd3d-proton and DXVK log lines back on (off by default) |
 | `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high` or `ultra`: the settings of `presets/<name>.conf` under those of `run.conf` and the command line |
@@ -616,10 +624,12 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=<flags>` | Frame generation's debug flags; the log counts replaced and missing inputs |
 | `VICTORY_PRESENT_TIMING=1` | Logs each present: time in Present, generated frames, display timestamps |
 | `VICTORY_FSR_HOST=1` | Without `VICTORY_FSR`: PC FSR 4 serves the title's own upscaling at its own sizes, on any profile |
-| `VICTORY_UI_PLANE=3840x2160` | The interface on a 4K plane of its own over the scene, with FSR too. **Set it whenever frame generation is on**: without it the interface glitches. At `VICTORY_OUTPUT=1920x1080` without FSR a split plane is on by default (`VICTORY_UI_PLANE=0` for none) |
+| `VICTORY_UI_PLANE=3840x2160` | The interface on a 4K plane of its own over the scene, with FSR too. **Set it whenever frame generation is on**: without it the interface glitches. Regular Series X play at `2560x1440` defaults to the 4K plane to keep map selections aligned (#887), including with FSR. Fixed benchmark profiles retain their previous defaults. At `1920x1080` without FSR a split plane is on by default. `VICTORY_UI_PLANE=0` opts out. |
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`: black bars on a screen that is not 16:9 |
 | `VICTORY_HDR=1` | HDR10 output: the game is told the display is HDR (`VICTORY_HDR_NITS`, 1000, is the peak brightness it is told) and presents PQ/BT.2020. Needs an HDR display and a surface that presents HDR (e.g. `gamescope --hdr-enabled`); without one the log says so and the frame goes out as SDR. Off by default; not tried on the test machine |
-| `VICTORY_KBM_PC=1` | PC-style keyboard and mouse layout (`VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`); see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_NATIVE_INPUT=0` | On by default: context-aware PC keyboard/mouse bindings (`config/native-keys.default.txt`, override with `VICTORY_NATIVE_KEYS=<file>`, `VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`, `VICTORY_KEYBOARD_EVENTS=0\|1\|log`). Set `=0` for the fallback pad table, or set `VICTORY_KBM_PC=1` (which automatically disables native mode unless `VICTORY_NATIVE_INPUT=1` is explicit); see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_KBM_PC=1` | Static controller-style PC keyboard and mouse layout (`VICTORY_MOUSE_SENS`, `VICTORY_MOUSE_INVERT_Y=1`); automatically disables `VICTORY_NATIVE_INPUT` unless explicitly forced; see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_INPUT_TIMING=1` | Diagnostic: logs one bounded 1 s GameInput timing aggregate per second (poll/source/publish/callback/lock/backlog microseconds; no input values logged). Off by default |
 | `VICTORY_DUALSENSE=1` | DualSense on USB: light bar, adaptive triggers and haptics as the PS5 build sends them (`VICTORY_HAPTICS_GAIN_DB`, 8), with its notch on R2 in vehicles, its split of rumble between the motors and vibration per zone (`VICTORY_PAD_EFFECTS_LOG=1` logs each change of a trigger's effect) |
 | `VICTORY_DUALSHOCK=1` | DualShock 4: light bar colours |
 | `VICTORY_RUMBLE_GAIN=2` | Controller motor strength (0.5 to 8); `VICTORY_DUALSENSE_RUMBLE=0` leaves a Sony controller's motors alone |
@@ -637,7 +647,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); writes `bench_stats.txt`, `bench_results.txt` ([PortWatch](https://portwatch-vi.xyz/lab/#report)), `buildwatch_report.txt` and `buildwatch_benchmark.json` ([BuildWatch](https://buildwatch.online/)) under `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, `BENCH_PROFILE=buildwatch` for BuildWatch's 1440p FSR quality profile (`*-buildwatch/`), or `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings (`*-conf/`, marked non-PortWatch) |
 | `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
 | `VICTORY_BENCH_GROUND_WAIT=<60..300>` | Ground-streaming wait timeout in seconds before route timing starts (default `60`; use the same value in both A/B arms on cold-cache runs) |
-| `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops automatically as soon as menus or the world draw `>= 100` calls/frame; up to 5 minutes) |
+| `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops permanently once menus or the world draw `>= 100` calls/frame for 8 consecutive frames; up to 5 minutes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |

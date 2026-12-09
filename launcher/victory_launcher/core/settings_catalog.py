@@ -322,10 +322,10 @@ _CURATED: dict[str, SettingMeta] = {
             "Set to On (3840×2160) when playing below 4K (1440p, 1080p with FSR, 720p) so menus "
             "and HUD scale properly, and whenever Frame Generation is enabled."
         ),
-        default_label="Default (Off — only 1080p without FSR; pick On below 4K)",
+        default_label="Default (Auto at 1440p play and 1080p without FSR)",
         choice_labels={
             "3840x2160": "On (3840×2160) — Separate 4K HUD layer (recommended below 4K & for Frame Gen)",
-            "0": "Force Off — Disable even at 1080p without FSR",
+            "0": "Force Off — Disable automatic UI plane",
         },
     ),
     "VICTORY_FULLSCREEN_RES": SettingMeta(
@@ -851,6 +851,19 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("FPS: Medium", "Re-warms pipelines"),
         rewarms_pipelines=True,
     ),
+    "VICTORY_RECORDS_VSHARP": SettingMeta(
+        key="VICTORY_RECORDS_VSHARP",
+        title="Direct GPU Descriptors",
+        group="Performance & Memory",
+        summary=(
+            "Automatic uses direct buffer and texture descriptors when supported by the driver. "
+            "Try Compatibility if the game still stutters once pipelines are ready. "
+            "Let pipeline preparation finish after restarting before comparing."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={"0": "Compatibility — Use the fallback descriptor path"},
+        rewarms_pipelines=True,
+    ),
     # --- Controls, Audio & UI ---
     "VICTORY_KBM_PC": SettingMeta(
         key="VICTORY_KBM_PC",
@@ -919,13 +932,15 @@ _CURATED: dict[str, SettingMeta] = {
     ),
     "VICTORY_SKIP_BINK": SettingMeta(
         key="VICTORY_SKIP_BINK",
-        title="Skip Startup & Menu Movies",
+        title="Skip Intro Movie (Legacy)",
         group="Controls, Audio & UI",
-        summary="Skips one-time logo/intro movies ('1'), or also skips looping menu background videos ('all').",
+        summary=(
+            "Legacy alias for intro-only movie skipping (broad skipping can crash in-game videos). "
+            "Prefer Skip Intro Movie Only instead."
+        ),
         default_label="Default (Off — Play all movies)",
         choice_labels={
-            "1": "One-Time Movies (1) — Skip startup logos & intro",
-            "all": "All Movies (all) — Also skip looping menu backgrounds",
+            "1": "Intro Only (1) — Legacy safe intro skip",
         },
     ),
     "VICTORY_PANEL": SettingMeta(

@@ -190,6 +190,8 @@ enum Quad {
     Whole,
     /// 4-bit enable mask (bits 0..3 = TL, TR, BL, BR) when any pixel differs.
     Pixels(u32),
+    /// A uniform effective MSAA mask, represented exactly by a static PSO.
+    Uniform(u32),
 }
 
 /// Enables per-quad pixel discarding (`USER_QUAD_MASK`) for partial
@@ -1487,6 +1489,7 @@ impl State {
     }
 
     /// Classifies the active quad sample mask against `p`'s sample count and mask.
+    #[inline(always)]
     fn quad_class(&mut self, p: &HostPipeline) -> Quad {
         let Some(mask) = self.quad_mask else {
             return Quad::Whole;
@@ -1502,15 +1505,32 @@ impl State {
         class
     }
 
+    #[inline(always)]
     fn quad_class_of(mask: u64, p: &HostPipeline) -> Quad {
         let all = if p.samples >= 16 {
             0xffff
         } else {
             (1u32 << p.samples) - 1
         };
-        let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
-        if fields.iter().all(|&f| f == p.sample_mask & all) {
+        const REPEAT: u64 = 0x0001_0001_0001_0001;
+        if mask & (u64::from(all) * REPEAT) == u64::from(p.sample_mask & all) * REPEAT {
             return Quad::Whole;
+        }
+        Self::quad_partial_class(mask, p, all)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quad_partial_class(mask: u64, p: &HostPipeline, all: u32) -> Quad {
+        let fields = [0, 1, 2, 3].map(|i| ((mask >> (16 * i)) as u32) & all);
+        if matches!(p.samples, 2 | 4 | 8) && !p.mesh && !p.rects {
+            let effective = fields.map(|f| f & p.sample_mask);
+            if effective.iter().all(|&f| f == p.sample_mask & all) {
+                return Quad::Whole;
+            }
+            if effective.iter().all(|&f| f == effective[0]) {
+                return Quad::Uniform(effective[0]);
+            }
         }
         let pixels = fields
             .iter()
@@ -1542,12 +1562,44 @@ impl State {
     /// mask omits pixels of the 2x2 quad (setting `self.quad_bits` for
     /// `USER_QUAD_MASK`), or falls back to `p` while the variant compiles or if
     /// `VICTORY_QUAD_MASK=0`.
+    #[inline(always)]
     fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
-        if !quad_mask_on() {
+        if !quad_mask_on() || self.quad_mask.is_none() {
             return p;
         }
-        let Quad::Pixels(pixels) = self.quad_class(p) else {
+        let class = self.quad_class(p);
+        if class == Quad::Whole {
             return p;
+        }
+        self.quad_partial_pipeline(p, class)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn quad_partial_pipeline<'p>(&mut self, p: &'p HostPipeline, class: Quad) -> &'p HostPipeline {
+        let pixels = match class {
+            Quad::Whole => return p,
+            Quad::Pixels(pixels) => {
+                if matches!(p.samples, 1 | 2 | 4 | 8) && !p.mesh && !p.rects {
+                    if let Some(v) = crate::pipeline::sample_coverage_pipeline(self.pipeline as This) {
+                        if !v.rects && !v.mesh && v.sample_mask == p.sample_mask {
+                            return v;
+                        }
+                    }
+                }
+                pixels
+            }
+            Quad::Uniform(mask) => {
+                if let Some(v) = crate::pipeline::static_sample_pipeline(self.pipeline as This, mask) {
+                    if v.rects == p.rects && v.mesh == p.mesh && v.sample_mask == mask {
+                        return v;
+                    }
+                }
+                // Preserve the original quad fallback when the variant is unavailable.
+                let raw = self.quad_mask.unwrap_or(u64::MAX);
+                let all = (1u32 << p.samples) - 1;
+                (0..4).fold(0u32, |bits, i| bits | (u32::from(((raw >> (16*i)) as u32 & all) != 0) << i))
+            }
         };
         match crate::pipeline::quad_pipeline(self.pipeline as This) {
             Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
@@ -1930,6 +1982,9 @@ impl State {
         // Enabled pixels of the 2x2 quad for the quad sample mask variant.
         if kind == victory_shader::emit::USER_QUAD_MASK {
             return self.quad_bits;
+        }
+        if kind == victory_shader::emit::USER_PIXEL_SAMPLES {
+            return (self.quad_mask.unwrap_or(u64::MAX) >> (32 * (dword & 1))) as u32;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
@@ -3366,7 +3421,7 @@ impl State {
                     .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
             })
         {
-            match self.beside_uav(table, n, &group.by_descriptor) {
+            match self.beside_uav(list, table, n, &group.by_descriptor) {
                 Some(snapped) => {
                     crate::records::count(crate::records::UAV_SNAP, 1);
                     crate::records::count(
@@ -3393,12 +3448,18 @@ impl State {
     /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside_table`)
     /// so subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight
     /// dispatches without paying PCIe GPU reads or copying unused slots.
-    fn beside_uav(&self, table: u64, n: u32, slots: &[(u32, usize)]) -> Option<u32> {
+    fn beside_uav(
+        &self,
+        list: &HostList,
+        table: u64,
+        n: u32,
+        slots: &[(u32, usize)],
+    ) -> Option<u32> {
         let bytes = n as usize * 32;
-        let (to, locator) = crate::records::uav_aside_table(bytes)?;
+        let (to, locator) = crate::records::uav_aside_table(list, bytes)?;
         // SAFETY: `table` and `to` each hold `n * 32` valid bytes and do not overlap;
         // `slots` (`group.by_descriptor`) is sorted and deduplicated by slot index.
-        unsafe { crate::records::copy_resolved_sparse_slots(table as usize, to, n, slots) };
+        unsafe { crate::records::copy_resolved_sparse_slots(list, table as usize, to, n, slots) };
         Some(locator)
     }
 
@@ -3416,9 +3477,9 @@ impl State {
     ) -> Option<u32> {
         let bytes = n as usize * 32;
         let copy_bytes = copy_n.min(n) as usize * 32;
-        let (to, locator) = crate::records::aside_table(bytes)?;
+        let (to, locator) = crate::records::aside_table(list, bytes)?;
         // SAFETY: `copy_bytes` is a multiple of 32 and `aside` never overlaps `table`.
-        unsafe { crate::records::copy_resolved_slots(table as usize, to, copy_bytes) };
+        unsafe { crate::records::copy_resolved_slots(list, table as usize, to, copy_bytes) };
         if copy_bytes < bytes {
             // SAFETY: remaining tail `[copy_bytes..bytes)` is inside the allocated ring slice.
             unsafe { std::ptr::write_bytes((to + copy_bytes) as *mut u8, 0, bytes - copy_bytes) };
@@ -3693,14 +3754,20 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        // One key per list, as textures have: no title resource is there.
+        // Retain every distinct view heap's stride table on `list` (even if the
+        // list rebinds a second view heap), since the list may outlive the
+        // title's heap object which owns the buffer. Setting bit 0 avoids
+        // colliding with aligned title resource pointers in `list.first_use`.
+        if let Some(buffer) = host.strides_buffer() {
+            let key = (windows::core::Interface::as_raw(buffer) as usize) | 1;
+            if list.first_use(key) {
+                list.keep(buffer);
+            }
+        }
+        // One pass trigger per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
@@ -8043,4 +8110,19 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn b9_select_static_mask_for_test<'a>(this: This, mask: u64, p: &'a HostPipeline) -> &'a HostPipeline {
+    let mut state = State::default();
+    state.pipeline = this as usize;
+    state.set_quad_mask(mask);
+    state.quad_pipeline(p)
+}
+
+#[cfg(test)]
+pub(crate) fn b9_coverage_word_for_test(mask: u64, dword: u32) -> u32 {
+    let mut state = State::default();
+    state.set_quad_mask(mask);
+    state.host_word(false, victory_shader::emit::USER_PIXEL_SAMPLES, 0, dword, None)
 }
