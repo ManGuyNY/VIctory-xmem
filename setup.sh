@@ -82,34 +82,87 @@ source_of() {
   echo "$stamp" > "$dir/.git/um-stamp"
 }
 
-# A 32-bit library in one of the usual 32-bit library dirs (byte 4 of an ELF
-# header is its class, 01 for 32-bit: /usr/lib holds 64-bit ones on Arch).
+# Check whether a file is a 32-bit ELF shared object (byte 4 of an ELF header
+# is its class: 01 for 32-bit, 02 for 64-bit).
+is_elf32() {
+  [ -r "$1" ] && [ "$(od -An -tx1 -j4 -N1 "$1" 2>/dev/null | tr -d '[:space:]')" = "01" ]
+}
+
+# A 32-bit library in standard 32-bit library dirs, LD_LIBRARY_PATH, or ldconfig.
 has_lib32() {
-  local f
-  for f in "/usr/lib/$1" "/usr/lib32/$1" "/usr/lib/i386-linux-gnu/$1"; do
-    if [ "$(od -An -tx1 -j4 -N1 "$f" 2>/dev/null)" = " 01" ]; then return 0; fi
+  local lib=$1 d f
+  for f in "/usr/lib/$lib" "/usr/lib32/$lib" "/usr/lib/i386-linux-gnu/$lib" "/lib/$lib" "/lib32/$lib"; do
+    if is_elf32 "$f"; then return 0; fi
   done
+  if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    local IFS=:
+    for d in $LD_LIBRARY_PATH; do
+      [ -n "$d" ] && is_elf32 "$d/$lib" && return 0
+    done
+  fi
+  if command -v ldconfig >/dev/null 2>&1; then
+    while IFS= read -r f; do
+      is_elf32 "$f" && return 0
+    done < <(ldconfig -p 2>/dev/null | awk -v l="$lib" '$1 == l { print $NF }')
+  fi
   return 1
 }
 
 # Old WoW64 Wine ships a 32-bit ntdll.so and runs on the host's 32-bit
-# libraries. New WoW64 (or a 64-bit-only Wine) has none and needs no 32-bit host libraries.
+# libraries. New WoW64 (WINEARCH=wow64 or a 64-bit-only Wine) needs no 32-bit
+# host libraries. Sets OLD_WOW64_NTDLL when detected.
+OLD_WOW64_NTDLL=
 old_wow64() {
-  local root pat
+  OLD_WOW64_NTDLL=
+  if [ "${WINEARCH:-}" = wow64 ]; then return 1; fi
+  local root pat bin match
   if [ -n "${PROTON_DIR:-}" ]; then
     root=$PROTON_DIR/files
   else
-    root=$(dirname "$(dirname "$(readlink -f "$WINE_BIN")")")
+    bin=$WINE_BIN
+    if [[ "$bin" != */* ]]; then
+      bin=$(command -v "$bin" 2>/dev/null || true)
+    fi
+    [ -n "$bin" ] || return 1
+    root=$(dirname "$(dirname "$(readlink -f "$bin")")")
   fi
   for pat in lib lib32 lib64 lib/i386-linux-gnu; do
-    compgen -G "$root/$pat/wine/i386-unix/ntdll.so" >/dev/null && return 0
-    compgen -G "$root/$pat/*/wine/i386-unix/ntdll.so" >/dev/null && return 0
+    for match in "$root/$pat/wine/i386-unix/ntdll.so" "$root/$pat"/*/wine/i386-unix/ntdll.so; do
+      if [ -e "$match" ]; then
+        OLD_WOW64_NTDLL=$match
+        return 0
+      fi
+    done
   done
   return 1
 }
 
+# Verify 32-bit glibc and FreeType before old-WoW64 wineboot creates a fresh
+# prefix. Scoped to step_prefix so build-only steps (sdk/mesa/victory) inside
+# 64-bit containers are never blocked.
+check_prefix_lib32() {
+  if [ "${VICTORY_SKIP_LIB32_CHECK:-0}" = 1 ]; then
+    echo "note: skipping 32-bit Wine prefix library check (VICTORY_SKIP_LIB32_CHECK=1)"
+    return 0
+  fi
+  if ! old_wow64; then return 0; fi
+  local lib32=()
+  has_lib32 libc.so.6 || lib32+=("32-bit glibc")
+  has_lib32 libfreetype.so.6 || lib32+=("32-bit FreeType")
+  if (( ${#lib32[@]} )); then
+    echo "install first, before the prefix is made: ${lib32[*]}" >&2
+    echo "  detected old-WoW64 runtime: ${PROTON_DIR:-$WINE_BIN} ($OLD_WOW64_NTDLL)" >&2
+    echo "  without 32-bit glibc/FreeType, wineboot fails or writes broken CaptionHeight=5434094 metrics" >&2
+    echo "  Fedora/Nobara:   glibc.i686 freetype.i686" >&2
+    echo "  Debian/Ubuntu:   libc6:i386 libfreetype6:i386 (after dpkg --add-architecture i386)" >&2
+    echo "  Arch/CachyOS:    lib32-glibc lib32-freetype2 (multilib)" >&2
+    echo "  alternatives:    run './setup.sh prefix' on the host (outside a 64-bit container), set WINEARCH=wow64, or override with VICTORY_SKIP_LIB32_CHECK=1" >&2
+    exit 1
+  fi
+}
+
 step_tools() {
-  local missing=() pc=() lib32=() need_mesa_deps=0 step rustup_init=0
+  local missing=() pc=() need_mesa_deps=0 step rustup_init=0
   if ! command -v rustup >/dev/null; then
     if command -v rustup-init >/dev/null; then
       rustup_init=1
@@ -144,21 +197,6 @@ step_tools() {
       echo "  Fedora/Nobara:   libdrm-devel libxcb-devel libX11-devel libXrandr-devel libxshmfence-devel wayland-devel wayland-protocols-devel"
       echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
       echo "  Arch/CachyOS:    libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
-      exit 1
-    fi
-  fi
-  # With old WoW64, wineboot stops at /lib/ld-linux.so.2 without the 32-bit C
-  # library, and without 32-bit FreeType it writes window metrics
-  # (CaptionHeight=5434094) that leave a black band instead of the game; the
-  # prefix keeps them.
-  if [[ " $* " == *" prefix "* ]] && [ ! -f "$WINEPREFIX/system.reg" ] && old_wow64; then
-    has_lib32 libc.so.6 || lib32+=("32-bit glibc")
-    has_lib32 libfreetype.so.6 || lib32+=("32-bit FreeType")
-    if (( ${#lib32[@]} )); then
-      echo "install first, before the prefix is made: ${lib32[*]}"
-      echo "  Fedora/Nobara:   glibc.i686 freetype.i686"
-      echo "  Debian/Ubuntu:   libc6:i386 libfreetype6:i386 (after dpkg --add-architecture i386)"
-      echo "  Arch/CachyOS:    lib32-glibc lib32-freetype2 (multilib)"
       exit 1
     fi
   fi
@@ -276,6 +314,7 @@ step_wine() {
 
 step_prefix() {
   if [ ! -f "$WINEPREFIX/system.reg" ]; then
+    check_prefix_lib32
     echo "creating the prefix (runtime: ${PROTON_DIR:-$WINE_BIN})"
     mkdir -p "$state"
     WINEDLLOVERRIDES='mscoree,mshtml=d;winemenubuilder.exe=d' WINESERVER="$WINESERVER_BIN" "$WINE_BIN" wineboot -u
