@@ -89,4 +89,22 @@ mkdir -p "$deps"
 step_sdk
 sdk_ready "$deps/msvc"
 [ -z "$(find "$deps" -maxdepth 1 -name 'msvc-incomplete.*' -print)" ]
+
+# Missing clang-cl/lld-link on PATH returns exit code 2 (distinguished from incomplete SDK 1).
+empty_bin="$work/empty-bin"
+mkdir -p "$empty_bin"
+rc=0
+PATH="$empty_bin" sdk_ready "$deps/msvc" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ]
+
+# Verbose mode prints compiler/linker stderr on probe failure.
+rm -f "$deps/msvc/Windows Kits/complete"
+err_out=$(sdk_ready "$deps/msvc" verbose 2>&1 || true)
+[[ "$err_out" == *"windows sdk compile probe failed"* ]]
+
+# VICTORY_SKIP_SDK_CHECK=1 bypasses the compiler probe when VC and Windows Kits exist,
+# while still rejecting a missing SDK tree.
+VICTORY_SKIP_SDK_CHECK=1 sdk_ready "$deps/msvc"
+if VICTORY_SKIP_SDK_CHECK=1 sdk_ready "$work/nonexistent"; then exit 1; fi
+
 echo 'SDK setup regression cases passed'
