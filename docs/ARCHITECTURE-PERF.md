@@ -5678,6 +5678,45 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
     - **Stability & parity:** **`0` hangs / `0` exceptions / `0` kernel amdgpu errors (`CLEAN_KERNEL`) / `0` refused PSOs / `0` dropped draws / `0` hardware RT parity losses across `67,845,035` BLAS lookups**; spotless `2560×1440` `screenshot.png`; clean exit with zero leftover processes or scopes.
   - **What the expectation got slightly wrong:** One single streaming spike reached `longest_ms = 472.4 ms` (`lowest = 12.2 fps`, vs `212.8 ms` / `22.5 fps` prior), though tail percentiles improved (`p95`, `p99`, `1% low`, `0.1% low`, `>50ms`, and `>100ms` all beat `68be7e3`) and `vram_gb` peaked at `19.3 GB` vs `18.0 GB` (still steady at `17.6–18.4 GB` across checkpoints).
 
+## 2026-12-09 — Fix black distant buildings and highway signs (`Spans::note_with_id` sub-4 KiB false evictions)
+
+- **Branch:** `fix/black-distant-buildings` off `main` (`fd3fb8f`).
+- **Symptom & root-cause diagnosis:**
+  - Distant buildings (and overhead highway signs in user capture `Video_2026-12-09_03-55-02.mp4`) rendered pitch black until getting close — reproducible unattended in 1 min on `downtown` `nort` (`20261209-074831-nort-buildwatch/screenshot.png`, RT/HWRT off, 80% VRAM).
+  - G-Buffer dumps (`GBuffer0..4`) and per-draw pixel history + host-GPU texture readback (`probe1`..`probe9`) on `MS_VS_TransformD_c5fd36bb_Wrapped` (`b7a81f5b96f4ca93`) + `PS_DeferredTextured_c5fd36bb_Wrapped` (`43e24028d4a1faef`) proved:
+    1. Black skyscrapers wrote `GBuffer0 = [0, 0, 0, 0]` and `GBuffer2 = [0, 0, 0, 128]` while normals/roughness/motion were valid.
+    2. Their bindless albedo (`ALB`, `MAT_IDX[0]`, `512×512` / `512×1024` / `1024×1024` BC1) was bit-identical between title memory and host GPU VRAM (`avg (228,230,230)` / `(125,124,115)`).
+    3. Their third material slot (`MAT_IDX[2]`) is a **1D color/tint LUT** (`TEXTURE1D`, `R8G8B8A8_UNORM_SRGB`, linear, 256-byte aligned, e.g. `20×1` = 256 B or `66×1` = 512 B) packed contiguously (`256 B–3072 B` back-to-back) in a streaming pool. On every black building, that slot was `made = 0`, `kept = NONE`, `T# = [0; 8]`, `q = not_in_q`, so sampling it returned `(0, 0, 0)` and zeroed the building albedo.
+    4. In `crates/victory-gpu/src/descriptor/host.rs` (`Spans::note_with_id`), hardcoded `const HEAD: u64 = 4096` evicted **every** existing placed texture starting within `4096` bytes (`start - 4095 .. start + 4096`) regardless of actual byte span. `48/48` logged stale evictions at world entry (`14,194` slots in the first second, `79,619` in 60 s) were completely disjoint adjacent sub-4 KiB linear 1D textures (`stale_end == start`, zero bytes of overlap), unmaking neighboring buildings' and signs' live `T#` descriptors to all zeros.
+- **Change (`crates/victory-gpu/src/descriptor/host.rs`):**
+  - Capped each placed texture's owned head interval in `Spans::note_with_id` at its actual byte length: `head_end = end.min(start.saturating_add(HEAD))`, marking an older span `[at, old_end)` clashing only when `at < head_end && old_end.min(at.saturating_add(HEAD)) > start`.
+  - Contiguous sub-4 KiB linear textures (`< 4096 B`) now coexist cleanly while genuine overlaps and all `>= 4 KiB` tiled textures retain identical eviction semantics.
+  - Added regression test `sub_page_contiguous_textures_coexist_without_false_eviction` (confirmed red before the fix, green after).
+- **Offline verification (`0` new warnings, `0` shader/pipeline rewarm):**
+  - `victory-gpu` (Wine, `--skip descriptor::tests::views_die_with_their_resource`): **583 passed / exact 6 known failed** (`5.68 s`).
+  - `victory-hle` (Wine): **183 passed / exact 5 known failed** (`4.05 s`).
+  - Release `victory.exe` rebuilt cleanly.
+- **Visual verification — 1-min BuildWatch 1440p `nort` `downtown` (`20261209-091209-nort-buildwatch` vs. baseline `20261209-074831-nort-buildwatch`):**
+  - Every pitch-black skyscraper and podium in `074831` now renders with full sunlit concrete facades in `091209`:
+    - `mid_left_tower`: mean RGB `(47.6, 45.3, 45.1)` (`2.1% < 25`) → **`(133.8, 118.3, 100.1)` (`0.0% < 25`)**
+    - `right1_tower`: `(19.3, 19.2, 17.5)` (`81.6% < 25`) → **`(77.4, 68.4, 56.0)` (`24.0% < 25`, dark windows only)**
+    - `right1_podium`: `(49.6, 42.6, 32.9)` (`49.5% < 25`) → **`(155.2, 138.1, 113.3)` (`0.0% < 25`)**
+    - `right2_tower`: `(10.3, 9.5, 8.2)` (`89.8% < 25`) → **`(74.1, 64.0, 51.8)` (`17.1% < 25`, dark windows only)**
+  - Logged disjoint stale evictions dropped from `48/48` (`14,194` at world entry) to **`0/48`** (all remaining evictions are genuine overlapping page reuse); `bench_stats`: `46.1` avg / `34.0` 1% low / `longest 45.0 ms` (vs `46.3` / `35.3` / `48.6 ms`).
+- **Pre-run expectation (6-min BuildWatch 1440p FSR 4 Quality HWRT `downtown`, `BENCH_NO_RESTART=1`, vs. `20261209-060916-rt-buildwatch`):**
+  - Prior (`060916`): `41.5` avg / `25.6` 1% low / `15.0` 0.1% low / `median 23.5 ms` / `p99 39.0 ms` / `longest 472.4 ms` / `>50ms 33` / `>100ms 4` / `19.3 GB` peak VRAM.
+  - Expected: comparable ~41–43 fps and bounded VRAM, zero black buildings/signs, zero device losses/errors, and lower descriptor churn.
+- **Measured 6-min BuildWatch 1440p HWRT `downtown` run (`20261209-091538-rt-buildwatch`, `play-bench-rt-fix-spans.log`, `samples-20261209-091540.csv`, route start `2026-12-09T08:18:48Z`, RX 7900 XT 20 GB, `BENCH_NO_RESTART=1`):**
+  - `average`: **`43.1` fps** vs `41.5` (`+1.6`, `14,239` frames over `330 s`, `route_status=ran`).
+  - `low_1pct`: **`26.7` fps** vs `25.6` (`+1.1`); `low_01pct`: **`16.7` fps** vs `15.0` (`+1.7`).
+  - Frame times: `median 22.9 ms` (vs `23.5`), `p90 28.6 ms` (vs `29.3`), `p95 30.7 ms` (vs `31.6`), `p99 37.4 ms` (vs `39.0`), `longest 167.6 ms` (vs `472.4`), `>50ms 28` (vs `33`), `>100ms 2` (vs `4`), `0` clock gaps `> 1.4 s`.
+  - `tools/analyze.py` (71 windows, `08:18:48Z..08:24:45Z`): mean `43.2` / median `41.2` / worst-10% `34.6 fps`, `frame_ms 23.87`, `gpu_wait_ms 9.07`, `preparing_ms 4.75`, `copy_ms 0.68`, `draws 6,581`, `dropped 0.00`, `card busy 99.6%`, `sysfs gpu_busy 98.0%` median / `sclk 2,758 MHz` / `mclk 1,249 MHz`.
+  - Memory: `vram_gb 17.9` peak vs `19.3` (`-1.4 GB`; `vram_points 14.04, 17.26, 17.17, 17.18, 17.16, 17.66` GB), `ram_gb 4.7` (vs `4.6`).
+  - Texture streaming: `new_texture` delta `744,760`, mean `35.42 ms` (`0` windows `> 50 ms`); `sharper_level` delta `101,431`, mean `35.43 ms` (`1` window `> 50 ms`); `written_to_shown` delta `760,526`, mean `50.61 ms` (`10` windows `> 50 ms`); `picked_textures` `longest_touch_wait_ms=0.0`, `longest_settle_ms=0.0`, `longest_page_move_ms=0.0`, `longest_print_parts_ms=1.05,1.72,2.75`. (`VICTORY_PAGES` off in BuildWatch profile.)
+  - **Stability & visuals:** `0` device removals / `0` errors / `0` copies `>= 1 s` / `0` clock gaps `> 1.4 s`; clean `2560×1440` `screenshot.png` with properly lit buildings, parking decks, and green highway signs.
+  - **What the expectation got wrong / exceeded:** FPS (`+1.6` avg, `+1.1` 1% low, `+1.7` 0.1% low), peak frame time (`472.4 → 167.6 ms`), and peak VRAM (`19.3 → 17.9 GB`) all improved alongside the visual fix, likely `[inference]` from eliminating tens of thousands of false stale evictions and descriptor re-churn; `written_to_shown` mean was slightly higher (`50.61 ms` vs `27.17 ms` in `060916`) because surviving 1D LUT slots now remain queued and upload normally instead of being dropped immediately on eviction `[inference]`.
+
+
 
 
 
