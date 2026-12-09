@@ -54,6 +54,13 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    /// Submissions begun before this upload's pool block was created, if any
+    /// may still be running (`crate::pool::begun_before`), so async copy-queue
+    /// flips wait for those graphics submissions too before publishing the slot.
+    pub(crate) fn begun_before(&self) -> u64 {
+        crate::pool::begun_before(&self.copy.texture).unwrap_or(0)
+    }
+
     /// Calls `f` when the copy has run: now if it has (or re-queues the slot
     /// via `remapped` if aborted/stolen before `then` was attached).
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
@@ -580,7 +587,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         if sharpened
             || (job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed))
         {
-            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+            let after = job.begun_before();
+            if after != 0 {
+                crate::descriptor::host::levels_changed_at(job.staging.memory as u64, after);
+            } else {
+                crate::descriptor::host::levels_changed(job.staging.memory as u64);
+            }
         }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
