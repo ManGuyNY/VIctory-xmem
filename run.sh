@@ -295,6 +295,10 @@ fi
 "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
+if [ "$code" -eq 53 ]; then
+  echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
+  echo "  Install a newer GE-Proton / Proton Experimental, set PROTON=/path/to/proton in run.conf, or re-run with VERBOSE=1." >&2
+fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

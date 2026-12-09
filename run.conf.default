@@ -7,7 +7,10 @@
 # the value after "=" is what applies when nothing sets it, shown by the menu
 # (it is not applied from here; empty: unset).
 # Your values go in run.conf, which the menu shows and edits (or on the command
-# line, for one run).
+# line, for one run). Host launcher paths (not shown in the F1 menu) also go in
+# run.conf, e.g.:
+#   GAME=/path/to/your/dump
+#   PROTON=/path/to/proton  (optional override; auto-detects Proton-CachyOS / GE-Proton / Steam Proton)
 
 # group: Graphics
 
