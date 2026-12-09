@@ -984,7 +984,7 @@ mod x86 {
         let (mut pos, mut idle) = (0, 0);
         while pos < blocks * per {
             let (mut taken, mut moved) = (0, false);
-            cx.avail = src.len().saturating_sub(cx.next) as u32;
+            cx.avail = src.len().saturating_sub(cx.next).min(ROUND_BYTES) as u32;
             let mut carry = 0;
             let mut base = 0;
             while base < n {
@@ -1407,7 +1407,7 @@ mod x86 {
     }
 
     /// [`bc1_color`].
-    #[target_feature(enable = "ssse3")]
+    #[target_feature(enable = "sse4.1,ssse3")]
     unsafe fn pack_color(ep: &[u8], ix: *const u8, out: *mut u8) {
         // SAFETY: the caller's SSE4.1 and SSSE3.
         unsafe {
@@ -1654,7 +1654,7 @@ mod x86 {
             let up = _mm_cvtsi32_si128(i32::from(16 - bits));
             a = _mm_sll_epi16(a, up);
             b = _mm_sll_epi16(b, up);
-            if ref_bits != 0 {
+            if ref_bits != 0 && ref_bits <= 16 {
                 let up = _mm_cvtsi32_si128(i32::from(16 - ref_bits));
                 a = _mm_add_epi16(a, _mm_sll_epi16(_mm_loadu_si128(reference as *const _), up));
                 b = _mm_add_epi16(

@@ -604,6 +604,9 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_THIN_URGENT=0` | Lists the title submitted wait behind lists still being recorded, as before. By default they are translated first |
 | `VICTORY_DSTORAGE_ORDER=fair`, `VICTORY_DSTORAGE_WAKE=all` | DirectStorage shares its workers between queues and wakes them all for a read, as before. By default the oldest batch goes first and one worker wakes for each read |
 | `VICTORY_DSTORAGE_LIBDEFLATE=0` | On by default: DirectStorage zlib streams are inflated by libdeflate (C, MIT; Rust bindings libdeflater, Apache-2.0; pinned 1.26.1) in one call instead of by zlib-rs. Set to `0` to revert to zlib-rs |
+| `VICTORY_BCPACK_SCALAR=1` | Force the scalar BCPack decoder instead of the default AVX2/SSE4.1/SSSE3 SIMD path |
+| `VICTORY_SKIP_SDK_CHECK=1` | Skip the `clang-cl`/`lld-link` Windows SDK compiler probe in `build.sh`/`setup.sh` (still checks `VC` and `Windows Kits` exist) |
+| `VICTORY_SKIP_LIB32_CHECK=1` | Skip the old-WoW64 32-bit `glibc`/`FreeType` check before creating a fresh Wine prefix in `setup.sh prefix` |
 | `VICTORY_CARD_DIRTY_SCAN=1` | Every copy in the card's memory is walked at each submission, as before. By default only the copies touched since the last one |
 | `VICTORY_QUAD_GUARD=1` | Pixel quad reads give 0 from lanes that did not run the block, for glass that flashes colored blocks. Changes the shader cache key. Off by default |
 | `VICTORY_POOL_MOVE=0` | On by default (`1`): relocate live textures out of sparse/draining 64 MiB texture blocks so fragmented heaps empty and return to the driver (`VICTORY_POOL_MOVE_MB`, default `128`, sets the pressure budget). Set to `0` to disable |
