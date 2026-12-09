@@ -60,7 +60,7 @@
 //! vertices is NaN. So indices past `VertexCount` widen the vertex view
 //! given to the bytes they name, meshlet indices are decoded from the bytes
 //! the console reads whatever the buffer's own counts say, and infinite or
-//! far positions are given as they are ([`given_position`]). The host build
+//! far positions are given as they are (`given_position`). The host build
 //! must never see an index at or past the `VertexCount` it is given (a
 //! device removal after minutes, #3706): indices are copied on the card and
 //! a triangle still naming one becomes `0,0,0` (`clamp_ib`), which is bytes
@@ -971,7 +971,7 @@ struct MeshletIb {
 /// (#3706: checked against 24 dumped structures, to float rounding);
 /// `swizzle` 2 is x, y, z, 1 is z, x, y and 0 is z, y, x of the three.
 /// A header that is not finite is decoded with like any other's, as the
-/// console does: its positions then go by [`given_position`]'s rule, each
+/// console does: its positions then go by `given_position`'s rule, each
 /// counted by its class. (Before, such a buffer was not given at all.)
 fn decode_title_quant24_vb(
     vb_va: u64,
@@ -1059,6 +1059,7 @@ fn position_class(p: [f32; 3]) -> PositionClass {
 /// title's own. `copy_vb`'s rule, for vertices decoded here. (Before,
 /// `sane_position`: any component not finite or farther than 1e10 made the
 /// position NaN, which the console does not do.)
+#[cfg(test)]
 fn given_position(p: [f32; 3]) -> [f32; 3] {
     match position_class(p) {
         PositionClass::XNan | PositionClass::YzNan => [f32::from_bits(NAN_BITS); 3],
@@ -1082,7 +1083,7 @@ const WIDEN_READ_MAX: u64 = 1 << 30;
 /// indices, 16 or 32 bits, to 32-bit ones, a triangle naming a vertex at or
 /// past the count given made `0,0,0`: the guard that the build never reads
 /// past its vertices, and a loss) and `copy_vb` (float positions to float3
-/// with [`given_position`]'s rule). Each value changed or classed is counted
+/// with `given_position`'s rule). Each value changed or classed is counted
 /// in `g_counts` ([`SANITIZE_COUNTS_AT`]). Integer work on the bits only, so
 /// no compiler folds a NaN test away. Sources are read through a root view
 /// 16-byte aligned, `src_bias` bytes in. One or two dimensions of 64-thread
@@ -9625,7 +9626,7 @@ impl HwRtManager {
     /// on the card against the count given (`clamp_ib`, at every build and
     /// refit, whose changes are counted there), and meshlet indices, which
     /// are not, make the geometry one that cannot be given. Positions go by
-    /// [`given_position`]'s rule, here or on the card (`copy_vb`). (Before,
+    /// `given_position`'s rule, here or on the card (`copy_vb`). (Before,
     /// vertices first, widened only for a float buffer whose copy covered
     /// the range, and out-of-range triangles `0,0,0` uncounted.)
     #[allow(clippy::too_many_arguments)]
