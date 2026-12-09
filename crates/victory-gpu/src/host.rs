@@ -526,8 +526,11 @@ const BURY_LAG_FRAMES: u64 = 3;
 
 /// Whether a retired entry from `(at, retired_frame)` is past the bury lag.
 fn bury_ready(at: u64, retired_frame: u64, finished: u64, current_frame: u64) -> bool {
-    at <= finished.saturating_sub(BURY_LAG)
-        || (at <= finished.saturating_sub(BURY_LAG_MIN)
+    let Some(submissions) = finished.checked_sub(at) else {
+        return false;
+    };
+    submissions >= BURY_LAG
+        || (submissions >= BURY_LAG_MIN
             && current_frame.saturating_sub(retired_frame) >= BURY_LAG_FRAMES)
 }
 
@@ -4038,6 +4041,19 @@ pub(crate) fn late_signal(
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     Ok(())
+}
+
+pub(crate) fn late_signal_borrowed(fence: crate::object::This, value: u64) -> bool {
+    let mut line = line();
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence), value));
+    LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
+    drop(line);
+    LINE_MOVED.notify_one();
+    RELAY_MOVED.notify_one();
+    true
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
@@ -11563,6 +11579,12 @@ mod batch {
     #[test]
     fn frame_paced_bury_lag_bounds_retired_and_landed_flights() {
         use super::{BURY_LAG, BURY_LAG_FRAMES, BURY_LAG_MIN, bury_ready, land_should_drain};
+        // An object retired before the first submission waits for the same lag.
+        assert!(!bury_ready(0, 0, 0, 0));
+        assert!(!bury_ready(0, 0, BURY_LAG_MIN - 1, BURY_LAG_FRAMES));
+        assert!(bury_ready(0, 0, BURY_LAG_MIN, BURY_LAG_FRAMES));
+        assert!(!bury_ready(0, 0, BURY_LAG - 1, 0));
+        assert!(bury_ready(0, 0, BURY_LAG, 0));
         // Below minimum submission floor: never ready even if many frames elapsed.
         assert!(!bury_ready(100, 1, 100 + BURY_LAG_MIN - 1, 1000));
         // At minimum submission floor, needs BURY_LAG_FRAMES frames elapsed.
