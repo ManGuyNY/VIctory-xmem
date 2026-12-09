@@ -2337,7 +2337,7 @@ mod tests {
         ) {
             let channels = decoder.channels();
             let table_idx = log2(FRAME_SAMPLES / len) as usize;
-            let num_bands = decoder.num_sfb[table_idx];
+            let num_bands = decoder.bands.num_sfb[table_idx];
             // No fill bits, no reserved bit set.
             w.put(1, 0);
             w.put(1, 0);
