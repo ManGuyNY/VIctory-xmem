@@ -7416,6 +7416,11 @@ impl HostList {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn kept_len(&self) -> usize {
+        self.deferred().kept.len()
+    }
+
     /// Marks `seg_mask` on the UAV (`is_uav == true`) or aside (`is_uav == false`)
     /// `VsharpRing` for this list's current recording, returning only the bits
     /// that were newly added to the unsubmitted mask.

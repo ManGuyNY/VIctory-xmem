@@ -4330,6 +4330,29 @@ fn map_tally(hosts: impl Iterator<Item = (usize, AsKind, Option<u64>)>) -> [[u64
     out
 }
 
+/// Opaque refcounted hold on a host TLAS (`Arc<HostAs>`) and its referenced
+/// `BlasRefs`, stored on command lists and `HostHeap::tlas_slots` so BLAS
+/// buffers referenced by a bound TLAS cannot be freed while shaders traverse it.
+#[derive(Clone)]
+pub(crate) struct TlasKeep(Arc<HostAs>);
+
+impl TlasKeep {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Replaces a TLAS's kept `BlasRefs` unless a remap failed to allocate its new
+/// table (`had_remap && named.is_none()`), in which case the indirect arguments
+/// still name the prior table and its BLAS refs must remain alive.
+fn update_tlas_refs<T>(slot: &mut Option<T>, had_remap: bool, named: Option<T>) -> Option<T> {
+    if !had_remap || named.is_some() {
+        std::mem::replace(slot, named)
+    } else {
+        None
+    }
+}
+
 /// A host structure: the identity of a console address's structure, fixed
 /// when the title's call was tapped (or a lifted dispatch first asked for
 /// it) and used again by later requests there that it holds
@@ -6853,7 +6876,9 @@ fn create_default_buffer(
             &mut res,
         )?;
     }
-    res.ok_or_else(windows::core::Error::empty)
+    let res = res.ok_or_else(windows::core::Error::empty)?;
+    let _ = crate::host::resident(&res);
+    Ok(res)
 }
 
 /// A host structure's buffer of `size` bytes (counted alive, `STATS[14]`,
@@ -6957,7 +6982,9 @@ fn create_cpu_buffer(
             &mut res,
         )?;
     }
-    res.ok_or_else(windows::core::Error::empty)
+    let res = res.ok_or_else(windows::core::Error::empty)?;
+    let _ = crate::host::resident(&res);
+    Ok(res)
 }
 
 /// The list to record into now: through [`crate::host::HostList`]'s own,
@@ -7244,7 +7271,12 @@ impl HwRtManager {
                 size = mem.size,
                 "hwrt: a new TLAS address"
             );
-            crate::descriptor::refresh_tlas_views(va, mem.gpu_va, mem.kept.own());
+            crate::descriptor::refresh_tlas_views(
+                va,
+                mem.gpu_va,
+                mem.kept.own(),
+                &TlasKeep(host.clone()),
+            );
         } else if kind == AsKind::Blas && was == Some(AsKind::Tlas) {
             tracing::warn!(console = format_args!("{va:#x}"), "hwrt: a BLAS built where a host TLAS was keyed");
         }
@@ -8491,6 +8523,7 @@ impl HwRtManager {
         instances: Option<u32>,
     ) {
         let started = std::time::Instant::now();
+        let had_remap = remap.is_some();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
@@ -8505,14 +8538,19 @@ impl HwRtManager {
             ledger.event(&Event::Set { va, placed });
             named
         };
-        let old = std::mem::replace(&mut *dest.refs.lock().unwrap_or_else(|e| e.into_inner()), named);
-        if let Some(old) = old {
+        // If `write_table` failed (OOM) on a remap, the indirect arguments keep
+        // naming the prior table: preserve `dest.refs` rather than clearing it.
+        if let Some(old) = update_tlas_refs(
+            &mut dest.refs.lock().unwrap_or_else(|e| e.into_inner()),
+            had_remap,
+            named,
+        ) {
             retire(old);
         }
         STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
-    /// Writes the remap table of the ledger's BLASes (made again in cached
+        /// Writes the remap table of the ledger's BLASes (made again in cached
     /// memory only when they changed) into upload memory of its own, and its
     /// address and mask into the remap's indirect arguments at `args`. The
     /// piece and the BLASes it names are kept in `cell` for this run of the
@@ -10566,9 +10604,9 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
         // (A TLAS's buffer is made with its identity.)
         let given = found.and_then(|(host, built)| {
             let (buffer, gpu_va) = host.mem().map(|m| (m.kept.own().clone(), m.gpu_va))?;
-            Some((host.serial, built, buffer, gpu_va))
+            Some((host, built, buffer, gpu_va))
         });
-        if let Some((serial, built, buffer, gpu_va)) = given {
+        if let Some((host, built, buffer, gpu_va)) = given {
             // Built by the title (as its calls came), or not yet: then the
             // empty TLAS its host one holds until a build of it. (Checked
             // either way: a build of it before this place in the card's
@@ -10579,7 +10617,9 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl 
                 STATS[18].fetch_add(1, Ordering::Relaxed);
                 note_tlas_missed(mgr, console_tlas_va, describe);
             }
+            let serial = host.serial;
             list.keep(&buffer);
+            list.hold(Box::new(host));
             list.defer_host(move || {
                 if let Some(mgr) = manager() {
                     mgr.bound_step(console_tlas_va, serial);
@@ -10632,9 +10672,12 @@ fn note_tlas_missed(mgr: &HwRtManager, console_tlas_va: u64, describe: impl FnOn
 }
 
 /// The host TLAS for a structure view in a descriptor heap, and what to
-/// keep: the empty one if there is none yet (made again when one is fixed,
+/// keep (both its buffer and `TlasKeep` holding `Arc<HostAs>` + `BlasRefs`):
+/// the empty one if there is none yet (made again when one is fixed,
 /// `crate::descriptor::refresh_tlas_views`).
-pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+pub(crate) fn tlas_for_descriptor(
+    console_tlas_va: u64,
+) -> Option<(u64, ID3D12Resource, Option<TlasKeep>)> {
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
@@ -10642,10 +10685,14 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
             && entry.host.kind == AsKind::Tlas
             && let Some(mem) = entry.host.mem()
         {
-            return Some((mem.gpu_va, mem.kept.own().clone()));
+            return Some((
+                mem.gpu_va,
+                mem.kept.own().clone(),
+                Some(TlasKeep(entry.host.clone())),
+            ));
         }
     }
-    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
+    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone(), None))
 }
 
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
@@ -14149,5 +14196,19 @@ mod tests {
         book.keep(0x1000, Console::new(Wrote::Copy, FLOOR, 1));
         book.kill(0x1000 + 1, FLOOR, Wrote::Build, 0, 2);
         assert_eq!(dump_row(0x1000, &book.kept[&0x1000], None, None), "0x1000 c - >=64 - - - x s0 w1 h0 by 0x1001+0x40");
+    }
+
+    #[test]
+    fn tlas_refs_preserve_prior_blas_set_when_remap_table_ooms() {
+        let mut refs: Option<&'static str> = Some("old_blas_refs");
+        // Remap OOM (`had_remap = true, named = None`): must keep prior refs alive.
+        assert_eq!(update_tlas_refs(&mut refs, true, None), None);
+        assert_eq!(refs, Some("old_blas_refs"));
+        // Successful remap replaces and returns the old refs for retirement.
+        assert_eq!(update_tlas_refs(&mut refs, true, Some("new_blas_refs")), Some("old_blas_refs"));
+        assert_eq!(refs, Some("new_blas_refs"));
+        // Zero-instance TLAS build (`had_remap = false, named = None`) clears and retires.
+        assert_eq!(update_tlas_refs(&mut refs, false, None), Some("new_blas_refs"));
+        assert_eq!(refs, None);
     }
 }

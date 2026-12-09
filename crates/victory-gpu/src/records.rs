@@ -2030,13 +2030,16 @@ pub(crate) unsafe fn copy_resolved_slots(
             if tsharp {
                 let cslot = if is_pure_buf { 0 } else { slot_words[3] };
                 let tdesc = if cslot != 0 {
-                    let (desc, kept) = c.host.read_tsharp_and_kept(cslot, null_tsharp);
+                    let (desc, kept, tlas) = c.host.read_tsharp_and_kept(cslot, null_tsharp);
                     if let Some(res) = kept {
                         let raw = res.as_raw() as usize;
                         if raw != last_kept {
                             list.keep(&res);
                             last_kept = raw;
                         }
+                    }
+                    if let Some(tlas) = tlas {
+                        list.hold(Box::new(tlas));
                     }
                     desc
                 } else {
@@ -2153,13 +2156,16 @@ pub(crate) unsafe fn copy_resolved_sparse_slots(
             if tsharp {
                 let cslot = if is_pure_buf { 0 } else { slot_words[3] };
                 let tdesc = if cslot != 0 {
-                    let (desc, kept) = c.host.read_tsharp_and_kept(cslot, null_tsharp);
+                    let (desc, kept, tlas) = c.host.read_tsharp_and_kept(cslot, null_tsharp);
                     if let Some(res) = kept {
                         let raw = res.as_raw() as usize;
                         if raw != last_kept {
                             list.keep(&res);
                             last_kept = raw;
                         }
+                    }
+                    if let Some(tlas) = tlas {
+                        list.hold(Box::new(tlas));
                     }
                     desc
                 } else {
@@ -3299,12 +3305,15 @@ mod tests {
         let Ok(list) = host.new_list() else {
             return;
         };
+        // Initialize `Canon` first so `probe_view_limit()` enables `records_vsharp`/`records_tsharp`.
+        let c = canon();
         if !victory_shader::emit::records_vsharp() || !victory_shader::emit::records_tsharp() {
             return;
         }
-        let c = canon();
         let null_tsharp = crate::descriptor::host::tsharp_null_desc();
-        assert_eq!(c.host.read_tsharp_and_kept(0, null_tsharp), (null_tsharp, None));
+        assert_eq!(c.host.read_tsharp_and_kept(0, null_tsharp).0, null_tsharp);
+        assert!(c.host.read_tsharp_and_kept(0, null_tsharp).1.is_none());
+        assert!(c.host.read_tsharp_and_kept(0, null_tsharp).2.is_none());
         let (to, _loc) = aside_table(&list, 64).expect("aside_table");
         let tdelta = victory_shader::emit::TSHARP_DELTA as usize * 32;
         // Poison the `T#` mirror slots first so we prove `copy_resolved_slots`
@@ -3334,7 +3343,8 @@ mod tests {
             got_uav, null_tsharp,
             "sparse pure buffer slot must overwrite stale T# with null"
         );
-        // Dropping/resetting an unsubmitted list cleanly releases ring unsub counts.
+        // Closing and resetting an unsubmitted list cleanly releases ring unsub counts.
+        list.close();
         list.reset();
         // `before_send` flushes dirty `T#`s cleanly even with no active heap copy.
         before_send();
