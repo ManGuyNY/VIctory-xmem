@@ -5838,6 +5838,11 @@ pub(crate) fn test_texture_2d(width: u64, height: u32, format: u32, flags: u32) 
     out
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn release_test_resource(this: This) {
+    let _ = crate::object::release(this);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1754,6 +1754,25 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+#[cfg(test)]
+pub(crate) fn note_unseen_for_test(texture: &ID3D12Resource, begun: u64) {
+    let raw = texture.as_raw() as usize;
+    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
+    UNSEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(raw, begun);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_unseen_for_test(texture: &ID3D12Resource) {
+    let raw = texture.as_raw() as usize;
+    UNSEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&raw);
+}
+
 const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
 
 fn with_reclaim<T>(texture: &ID3D12Resource, read: impl FnOnce(&Reclaim) -> T) -> Option<T> {
