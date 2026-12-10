@@ -36,6 +36,24 @@ Launch from your desktop application menu as **Xmemlauncher**, or from a termina
 flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 ```
 
+### Instant Play (`--play`)
+
+To boot straight into the game without opening the launcher window (for terminal shortcuts, desktop quick actions, or Steam Non-Steam Game launch options), pass `--play` (or `-p`):
+
+```sh
+flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play
+```
+
+This bypasses GTK startup completely and runs `./run.sh play` on the host using your saved repository path, Gamescope wrapper settings, and Nix shell from `~/.config/xmemlauncher/launcher.json`. Right-clicking **Xmemlauncher** in your desktop app grid/dock also offers **Play VIctory Immediately**.
+
+Optional companion flags with `--play`:
+
+- `--run-stale` — start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
+- `--no-gamescope` — bypass saved Gamescope settings for this launch (useful inside Steam Gaming Mode).
+- `--repo /path/to/VIctory-xmem` — use a specific checkout instead of the saved path.
+- `--dry-run` — print the resolved host command and exit without launching.
+- Trailing `KEY=VALUE` arguments (for example `MUTE=1` or `CONSOLE=series-s`) are forwarded straight to `./run.sh play`.
+
 ## Features
 
 1. **Play, Stop, Branch Switching, Version Rollback & Setup Checks (`Play & Status`)**
@@ -56,12 +74,12 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
    - Preserves all comments, blank lines, ordering, custom values, and unknown variables verbatim; never touches `run.conf` until you explicitly click **Save to run.conf**.
 4. **Shader & Pipeline Cache Status + Safe Pruning (`Shader & Pipeline Cache`)**
    - Shows binary build freshness, translated shader counts, `known-shaders.bin` / `known-pipelines.bin` / `native-id.bin` status, and every `native-*` pipeline cache directory with `.pso` count and disk usage.
-   - Always marks and protects the active pipeline cache folder from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
+   - Always marks and protects the active pipeline cache folder (as well as the companion standard/HWRT cache for your current checkout) from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
 5. **Hardware Detection & Strictly Opt-In Tuning (`Hardware & Tuning`)**
    - Detects GPU model/architecture (AMD RDNA 2 / RDNA 3 / RDNA 4, NVIDIA, Intel), VRAM size, Resizable BAR status, CPU model/cores (including Ryzen X3D and 5800X3D detection), total system RAM, and display resolution.
    - Offers side-by-side hardware-tailored recommendations with plain-English explanations and explicit **Apply Selected** or **Decline & Keep Current** buttons (declining persists per hardware profile so it never nags or overrides your settings).
-6. **Non-Destructive Update Checker (Startup, Every 10 Minutes, Post-Play & Pre-Report)**
-   - Checks at startup, automatically every 10 minutes, right after a game or build session ends, and before creating a diagnostic report (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch.
+6. **Non-Destructive Update Checker (Startup, Post-Play & Pre-Report)**
+   - Checks at startup, right after a game or build session ends, and before creating a diagnostic report (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch — with no periodic background polling while playing.
    - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`) — including a **Pull Update First** option right inside the diagnostic report dialog if your checkout is behind upstream.
 
 7. **Gamescope (`Gamescope`)**
@@ -90,3 +108,7 @@ All core logic lives in `launcher/victory_launcher/core/` with zero GTK dependen
 ```sh
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
+
+### Using an existing Nix shell
+
+In **Prepare → Build Environment → Nix shell file**, enter the path to your own trusted `shell.nix` (absolute or relative to the selected checkout), then apply the entry. The launcher runs Setup, Build, Shaders, Warm and Play using `nix-shell <file> --run ...` on the host. This takes precedence over Distrobox; clear the entry to restore the previous environment. Nix must already be installed and accessible to the host launcher. The launcher does not install Nix or change your Nix expression. If Setup reports missing programs, add them to the selected expression rather than installing host packages. Hardware discovery and Git/update operations remain host-side. Shell hooks are executed only when you explicitly choose an expression and start a task; use a trusted expression.

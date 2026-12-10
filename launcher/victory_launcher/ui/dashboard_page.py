@@ -614,7 +614,15 @@ class DashboardPage(Gtk.Box):
         if r.can_play:
             self._play_btn.set_sensitive(True)
             self._stale_btn.set_visible(False)
-            if r.shaders_stale or r.warm_stale:
+            if r.hdr_enabled:
+                self._hero_subtitle.set_label(
+                    "Warning: HDR is enabled, which is currently broken and prevents the game from booting — disable HDR below."
+                )
+            elif r.hwrt_enabled and (r.shaders_stale or r.warm_stale):
+                self._hero_subtitle.set_label(
+                    "Hardware RT is enabled — run Translate Shaders and Warm Pipelines below (or Run Needed Steps) to avoid hitches."
+                )
+            elif r.shaders_stale or r.warm_stale:
                 self._hero_subtitle.set_label(
                     "Ready to play, though shaders or pipelines changed — re-run them below to avoid hitches."
                 )
@@ -667,7 +675,7 @@ class DashboardPage(Gtk.Box):
     def update_version_status(self, status: UpdateStatus) -> None:
         sub = status.message
         if status.checked_at_utc:
-            sub = f"{sub}  (checked {status.checked_at_utc}; auto-checks every 10 min)"
+            sub = f"{sub}  (checked {status.checked_at_utc})"
         self._update_row.set_subtitle(esc(sub))
         self._update_details_btn.set_visible(
             status.state in (UpdateState.UPDATE_AVAILABLE, UpdateState.LOCAL_AHEAD, UpdateState.UP_TO_DATE)

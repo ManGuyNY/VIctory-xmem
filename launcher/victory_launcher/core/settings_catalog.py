@@ -51,6 +51,7 @@ class SettingMeta:
     default_label: str = "Default"
     impacts: tuple[str, ...] = ()
     rewarms_pipelines: bool = False
+    warning: str = ""
     kind: str = "choice"  # "choice", "path", "text"
 
     def __post_init__(self) -> None:
@@ -74,6 +75,7 @@ class DisplaySetting:
     impacts: tuple[str, ...]
     rewarms_pipelines: bool
     kind: str
+    warning: str = ""
 
     def label_for(self, value: str | None) -> str:
         """Return the full descriptive human-friendly label (used in dropdown popovers)."""
@@ -123,6 +125,14 @@ class DisplaySetting:
 
 _CURATED: dict[str, SettingMeta] = {
     # --- Essential ---
+    "PROTON": SettingMeta(
+        key="PROTON",
+        title="Preferred Proton Folder (blank = auto)",
+        group="Essential",
+        summary="Optional absolute host path to a Proton installation containing files/bin/wine. Clear to restore automatic detection. Use the same runtime for setup and play.",
+        default_label="Default (Auto)",
+        kind="text",
+    ),
     "VICTORY_PRESET": SettingMeta(
         key="VICTORY_PRESET",
         title="Quality Preset",
@@ -190,8 +200,8 @@ _CURATED: dict[str, SettingMeta] = {
         title="Ray Tracing",
         group="Essential",
         summary=(
-            "Enables hardware-accelerated ray-traced lighting and reflections (~34 fps avg at 1440p FSR Balanced "
-            "on RX 7900 XT). Turning this OFF boosts FPS (~40+ fps) and saves ~1–2 GB of VRAM."
+            "Enables ray-traced lighting and reflections (runs on GPU RT cores via DXR 1.1 by default, "
+            "~44 fps avg at 1440p FSR Quality on RX 7900 XT). Turning this OFF boosts FPS and saves ~1–2 GB of VRAM."
         ),
         default_label="Default (On — Ray tracing enabled)",
         choice_labels={
@@ -199,6 +209,23 @@ _CURATED: dict[str, SettingMeta] = {
             "1": "On — Ray-traced reflections & global illumination",
         },
         impacts=("FPS: High", "Visuals: High", "VRAM: Medium"),
+    ),
+    "VICTORY_HW_RT": SettingMeta(
+        key="VICTORY_HW_RT",
+        title="Hardware Ray Tracing (DXR 1.1)",
+        group="Essential",
+        summary=(
+            "Default RT backend: runs ray-tracing queries directly on your GPU's RT cores via DXR 1.1 for ~20% higher FPS "
+            "with RT on. Automatically falls back to software RT on GPUs without DXR 1.1; set Off to force software RT fallback. "
+            "Switching between Hardware and Software RT needs shaders + pipeline warming once for that mode."
+        ),
+        default_label="Default (On — Hardware RT)",
+        choice_labels={
+            "0": "Off — Software RT fallback (needs software shaders + warm)",
+            "1": "On — DXR 1.1 hardware RT (default)",
+        },
+        impacts=("FPS: Higher with RT", "Re-warms if changed"),
+        rewarms_pipelines=True,
     ),
     "VICTORY_FRAME_INTERVAL_MS": SettingMeta(
         key="VICTORY_FRAME_INTERVAL_MS",
@@ -355,17 +382,25 @@ _CURATED: dict[str, SettingMeta] = {
         title="HDR10 Output",
         group="Upscaling & Display",
         summary=(
-            "Outputs HDR10 (PQ/BT.2020) when running on an HDR-capable display and HDR compositor surface "
-            "(such as gamescope --hdr-enabled). Falls back to SDR if the display does not accept HDR."
+            "Warning: HDR is currently broken — it does not work and prevents the game from booting. "
+            "Leave this Off (SDR)."
         ),
         default_label="Default (Off — SDR)",
-        choice_labels={"0": "Off — Standard SDR", "1": "On — HDR10 output"},
+        choice_labels={
+            "0": "Off — Standard SDR",
+            "1": "On (Broken) — HDR10 (game will not boot)",
+        },
+        impacts=("Currently broken",),
+        warning="Broken: does not work and prevents the game from booting.",
     ),
     "VICTORY_HDR_NITS": SettingMeta(
         key="VICTORY_HDR_NITS",
         title="HDR Peak Brightness",
         group="Upscaling & Display",
-        summary="Peak brightness (in nits) reported to the game's HDR tone mapper when HDR10 Output is enabled.",
+        summary=(
+            "Peak brightness (in nits) reported to the game's HDR tone mapper. "
+            "Note: HDR output is currently broken and prevents the game from booting."
+        ),
         default_label="Default (1000 nits)",
         choice_labels={
             "400": "400 nits (DisplayHDR 400)",
@@ -633,6 +668,15 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_WEATHER": SettingMeta(
+        key="VICTORY_WEATHER",
+        title="Weather",
+        group="Visual Fixes",
+        summary="Varied enables the full dynamic weather cycle instead of story and season restrictions. Requires restart; ignored during benchmark runs and routes.",
+        default_label="Game (stock)",
+        choice_labels={"game": "Game", "varied": "Varied"},
+        impacts=("Restart required",),
+    ),
     "VICTORY_KILL_CONTINUE": SettingMeta(
         key="VICTORY_KILL_CONTINUE",
         title="Fix Frosted-Glass Lines",
@@ -677,6 +721,14 @@ _CURATED: dict[str, SettingMeta] = {
             "title": "1:1 Xbox Cores (title) — Strict mapping on 14+ core CPUs",
         },
         impacts=("CPU frame time",),
+    ),
+    "SWAP_MAX_MB": SettingMeta(
+        key="SWAP_MAX_MB",
+        title="Game Swap Limit",
+        group="Performance & Memory",
+        summary="Maximum swap (MiB) for the game scope. Default 2048; 0 disables swap. A higher limit can help low-RAM hosts avoid the scope limit, but does not add GPU memory.",
+        default_label="Default (2048 MiB)",
+        impacts=("RAM stability",),
     ),
     "KEEP_FREE": SettingMeta(
         key="KEEP_FREE",
@@ -865,13 +917,130 @@ _CURATED: dict[str, SettingMeta] = {
         rewarms_pipelines=True,
     ),
     # --- Controls, Audio & UI ---
+    "VICTORY_NATIVE_INPUT": SettingMeta(
+        key="VICTORY_NATIVE_INPUT",
+        title="Native PC Keyboard & Mouse",
+        group="Controls, Audio & UI",
+        summary=(
+            "Context-aware PC keyboard and mouse bindings (WASD movement and car throttle, "
+            "direct 1:1 camera, world-map mouse, radial wheels, and aircraft controls)."
+        ),
+        default_label="Default (On)",
+        choice_labels={"0": "Off — Static/fallback pad", "1": "On — Native PC layout"},
+    ),
+    "VICTORY_MOUSE_CAMERA": SettingMeta(
+        key="VICTORY_MOUSE_CAMERA",
+        title="Mouse Camera Mode",
+        group="Controls, Audio & UI",
+        summary=(
+            "Direct injects 1:1 raw mouse motion straight into the game's camera with no "
+            "stick deadzone or smoothing. Stick uses emulated right-stick movement."
+        ),
+        default_label="Default (Direct 1:1)",
+        choice_labels={"direct": "Direct 1:1 — Raw camera hook", "stick": "Stick — Emulated right stick"},
+    ),
+    "VICTORY_MOUSE_SENS": SettingMeta(
+        key="VICTORY_MOUSE_SENS",
+        title="Mouse Sensitivity",
+        group="Controls, Audio & UI",
+        summary="Multiplier for mouse camera look speed (default 1.0).",
+        default_label="Default (1.0)",
+        choice_labels={
+            "0.5": "0.5x (Slow)",
+            "0.75": "0.75x",
+            "1.0": "1.0x (Default)",
+            "1.25": "1.25x",
+            "1.5": "1.5x",
+            "2.0": "2.0x (Fast)",
+        },
+    ),
+    "VICTORY_ADS_SENS": SettingMeta(
+        key="VICTORY_ADS_SENS",
+        title="Mouse ADS Sensitivity",
+        group="Controls, Audio & UI",
+        summary="Sensitivity multiplier while aiming a weapon on foot (0.1 to 2.0).",
+        default_label="Default (1.0)",
+        choice_labels={
+            "0.4": "0.4x (Precise)",
+            "0.6": "0.6x",
+            "0.8": "0.8x",
+            "1.0": "1.0x (Match hip-fire)",
+            "1.25": "1.25x",
+        },
+    ),
+    "VICTORY_MOUSE_INVERT_Y": SettingMeta(
+        key="VICTORY_MOUSE_INVERT_Y",
+        title="Invert Mouse Y Axis",
+        group="Controls, Audio & UI",
+        summary="Flips vertical mouse look up/down.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off — Standard", "1": "On — Inverted Y"},
+    ),
+    "VICTORY_MAP_MOUSE": SettingMeta(
+        key="VICTORY_MAP_MOUSE",
+        title="World Map Mouse",
+        group="Controls, Audio & UI",
+        summary=(
+            "Full shows a real mouse cursor on the world map with click select, drag pan, "
+            "and cursor-pivot scroll zoom. Wheel keeps scroll zoom only."
+        ),
+        default_label="Default (Full)",
+        choice_labels={
+            "full": "Full — Cursor, drag & zoom",
+            "wheel": "Wheel — Scroll zoom only",
+            "0": "Off — Gamepad map only",
+        },
+    ),
+    "VICTORY_VEHICLE_AUTO_CENTER": SettingMeta(
+        key="VICTORY_VEHICLE_AUTO_CENTER",
+        title="Vehicle Camera Auto-Center",
+        group="Controls, Audio & UI",
+        summary=(
+            "Auto holds the vehicle camera for 1.5 s after mouse movement before re-centering. "
+            "Off disables auto-centering completely. Press F8 in-game to cycle live."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Hold 1.5s after look",
+            "off": "Off — Never auto-center",
+            "on": "On — Stock auto-center",
+        },
+    ),
+    "VICTORY_LMB_MELEE": SettingMeta(
+        key="VICTORY_LMB_MELEE",
+        title="Left Click Unarmed Melee",
+        group="Controls, Audio & UI",
+        summary="On foot while unarmed, left mouse click also triggers melee punch (X).",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — LMB punches unarmed"},
+    ),
+    "VICTORY_PROMPTS": SettingMeta(
+        key="VICTORY_PROMPTS",
+        title="On-Screen Button Prompts",
+        group="Controls, Audio & UI",
+        summary=(
+            "Replaces the game's on-screen Xbox icons with PC keyboard keycaps or PlayStation "
+            "button symbols at launch. Auto picks PlayStation for DualSense/DualShock, Xbox for "
+            "Xbox/generic controllers, or PC keycaps for keyboard & mouse."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Detect controller / DualSense / KB&M",
+            "xbox": "Xbox — Stock icons",
+            "keyboard": "Keyboard — PC keycaps",
+            "playstation": "PlayStation — PS symbols",
+        },
+    ),
     "VICTORY_KBM_PC": SettingMeta(
         key="VICTORY_KBM_PC",
-        title="PC Keyboard & Mouse Controls",
+        title="Static PC Pad Layout (Legacy)",
         group="Controls, Audio & UI",
-        summary="Enables PC-style WASD + mouse camera controls instead of raw console keyboard bindings.",
+        summary=(
+            "Legacy static controller-style PC mapping, only used when Native PC Keyboard & "
+            "Mouse is turned off. Safe to leave off."
+        ),
         default_label="Default (Off)",
-        choice_labels={"0": "Off — Default bindings", "1": "On — PC keyboard & mouse layout"},
+        choice_labels={"0": "Off — Use Native PC layout", "1": "On — Static fallback pad"},
     ),
     "VICTORY_DUALSENSE": SettingMeta(
         key="VICTORY_DUALSENSE",
@@ -986,6 +1155,96 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Experimental look-ahead"},
     ),
+    "VICTORY_HW_RT_REFIT": SettingMeta(
+        key="VICTORY_HW_RT_REFIT",
+        title="Hardware RT: Refit Updates",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, updates matching BLAS geometry in place via DXR refit (0 forces full rebuilds).",
+        default_label="Default (On — Refit)",
+        choice_labels={"0": "Off — Full rebuild each update", "1": "On — DXR refit (default)"},
+    ),
+    "VICTORY_HW_RT_ARENA": SettingMeta(
+        key="VICTORY_HW_RT_ARENA",
+        title="Hardware RT: Shared BLAS Blocks",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, sub-allocates BLAS buffers from shared 64 MiB blocks instead of per-BLAS buffers.",
+        default_label="Default (On — Shared blocks)",
+        choice_labels={"0": "Off — Separate buffer per BLAS", "1": "On — Shared 64 MiB blocks"},
+    ),
+    "VICTORY_HW_RT_DEMOTE": SettingMeta(
+        key="VICTORY_HW_RT_DEMOTE",
+        title="Hardware RT: Compact Idle Structures",
+        group="Advanced & Experimental",
+        summary="On by default with Hardware Ray Tracing: rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
+        default_label="Default (On — Compact idle)",
+        choice_labels={"0": "Off — Keep updatable BLAS uncompacted", "1": "On — Compact idle BLAS (default)"},
+        impacts=("VRAM: Lower with HWRT",),
+    ),
+    "VICTORY_HW_RT_PACK": SettingMeta(
+        key="VICTORY_HW_RT_PACK",
+        title="Hardware RT: Return Sparse Blocks",
+        group="Advanced & Experimental",
+        summary="Experimental: packs sparse long-lived HWRT BLAS blocks into fuller ones and returns freed 64 MiB blocks to the GPU.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Experimental defragment"},
+    ),
+    "VICTORY_HW_RT_REUSE": SettingMeta(
+        key="VICTORY_HW_RT_REUSE",
+        title="Hardware RT: Drop Overwritten Structures",
+        group="Advanced & Experimental",
+        summary=(
+            "On by default with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
+            "so HWRT VRAM stays bounded instead of growing until OOM."
+        ),
+        default_label="Default (On — Reclaim BLAS)",
+        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (default)"},
+        impacts=("VRAM: Essential for HWRT",),
+    ),
+    "VICTORY_HW_RT_NAMED": SettingMeta(
+        key="VICTORY_HW_RT_NAMED",
+        title="Hardware RT: Count Overwritten Structures",
+        group="Advanced & Experimental",
+        summary="Diagnostic: logs counts of kept HWRT structures that the title overwrote or named in a TLAS.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Diagnostic counts"},
+    ),
+    "VICTORY_HW_RT_NAMED_DUMP": SettingMeta(
+        key="VICTORY_HW_RT_NAMED_DUMP",
+        title="Hardware RT: Dump Kept Structures",
+        group="Advanced & Experimental",
+        summary="Diagnostic (with Count Overwritten Structures = On): dumps every kept HWRT structure address once per minute.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Verbose minute dump"},
+    ),
+    "VICTORY_HW_RT_LEAN_BUILDER": SettingMeta(
+        key="VICTORY_HW_RT_LEAN_BUILDER",
+        title="Hardware RT: Lean Title Builder",
+        group="Advanced & Experimental",
+        summary="Experimental: skips title-side GPU BVH builds when lifted HWRT shaders trace host structures instead.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off — Keep title builder", "1": "On — Experimental lean builder"},
+    ),
+    "VICTORY_HW_RT_LIFT": SettingMeta(
+        key="VICTORY_HW_RT_LIFT",
+        title="Hardware RT: Lift Traversal Loops",
+        group="Advanced & Experimental",
+        summary="Diagnostic: 0 finds and counts RT traversal loops without lifting them to DXR RayQuery (alters HWRT shader cache).",
+        default_label="Default (On — Lift loops)",
+        choice_labels={"0": "Off — Count only (no lift)", "1": "On — Lift to DXR RayQuery"},
+        rewarms_pipelines=True,
+    ),
+    "VICTORY_HW_RT_WHY": SettingMeta(
+        key="VICTORY_HW_RT_WHY",
+        title="Hardware RT: Lift Diagnostic Detail",
+        group="Advanced & Experimental",
+        summary="Diagnostic for shader translation: prints to stderr why each RT traversal loop was lifted or kept in software.",
+        default_label="Default (Off)",
+        choice_labels={
+            "1": "Level 1 — Summary reasons",
+            "2": "Level 2 — Loop proofs & loads",
+            "3": "Level 3 — Full lane-mask detail",
+        },
+    ),
     "VICTORY_WARM_SYNC": SettingMeta(
         key="VICTORY_WARM_SYNC",
         title="Fsync Every Warmed Pipeline File",
@@ -1050,6 +1309,9 @@ _FALLBACK_GROUP_MAP: dict[str, str] = {
 def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
     """Merge `run.conf.default` definitions with curated plain-English metadata."""
     merged: list[DisplaySetting] = []
+    # PROTON is a shell-only path, not an in-game menu setting.
+    if not any(sdef.name == "PROTON" for sdef in defs):
+        defs = [*defs, SettingDef("PROTON", "Preferred Proton Folder", "", "", (), "")]
     for sdef in defs:
         meta = _CURATED.get(sdef.name)
         if meta is not None:
@@ -1067,6 +1329,7 @@ def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
                     impacts=meta.impacts,
                     rewarms_pipelines=meta.rewarms_pipelines,
                     kind=meta.kind,
+                    warning=meta.warning,
                 )
             )
         else:

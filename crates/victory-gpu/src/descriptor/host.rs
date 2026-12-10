@@ -947,10 +947,13 @@ fn placed_identity(resource: &[u32; 14]) -> [u32; 12] {
     ]
 }
 
-/// The first bytes of a placed texture that are its own: the 4 KiB block
-/// its smallest levels share. (Of 129
-/// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// Upper bound on the first bytes of a placed texture that are its own: the
+/// 4 KiB block a tiled texture's smallest levels share, capped at each
+/// texture's own byte span so smaller linear textures packed back-to-back
+/// inside a 4 KiB page (such as 256-byte-aligned 1D tint LUTs) do not clash
+/// with disjoint neighbours. (Of 129 pairs of overlapping tiled neighbours in
+/// the listings of runs 188 and 189, none starts closer than 0x2000 to the
+/// one before it.)
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -985,15 +988,17 @@ impl Spans {
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
     /// the title wrote it now, so the slots whose views cannot be there
     /// with it are stale: they are returned, and forgotten. Those are the
-    /// views that start within [`HEAD`] bytes of it, at another address or
-    /// with another length: no two textures share the block of their
-    /// smallest levels, and a view that only reaches into the address range
-    /// of an older texture's larger levels says nothing. (Any overlap at
-    /// full size was the rule until run 188, where it made null the slots
-    /// of textures packed that way: each view written took its neighbours
-    /// out of the queue and off the card, for good.) Otherwise (a draw made
-    /// the slot from what it held) a view that clashes with other spans is
-    /// left out.
+    /// views whose own first block (at most [`HEAD`] bytes, capped at the
+    /// texture's byte length) overlaps `[start, end.min(start + HEAD))`, at
+    /// another address or with another length/identity: no two textures share
+    /// the block of their smallest levels, contiguous sub-4 KiB linear
+    /// textures coexist without evicting one another, and a view that only
+    /// reaches into the address range of an older tiled texture's larger
+    /// levels says nothing. (Any overlap at full size was the rule until run
+    /// 188, where it made null the slots of textures packed that way: each
+    /// view written took its neighbours out of the queue and off the card,
+    /// for good.) Otherwise (a draw made the slot from what it held) a view
+    /// that clashes with other spans is left out.
     #[cfg(test)]
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
         self.note_with_id(index, start, end, [0; 12], newer)
@@ -1017,11 +1022,14 @@ impl Spans {
         if end <= start {
             return Vec::new();
         }
-        // The spans the view cannot be there with.
+        // The spans whose own first block (at most `HEAD` bytes) overlaps
+        // `[start, head_end)`.
+        let head_end = end.min(start.saturating_add(HEAD));
         let clashing: Vec<u64> = self
             .by_start
-            .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-            .map(|(at, _)| *at)
+            .range(start.saturating_sub(HEAD - 1)..head_end)
+            .filter(|&(&at, &(old_end, _, _))| old_end.min(at.saturating_add(HEAD)) > start)
+            .map(|(&at, _)| at)
             .collect();
         let mut stale = Vec::new();
         for at in clashing {
@@ -2995,7 +3003,10 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = total.min(1 << 16);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         let vsharp = !self.sampler && self.raw != 0 && victory_shader::emit::records_vsharp();
         let tsharp = vsharp && victory_shader::emit::records_tsharp();
@@ -3015,7 +3026,7 @@ impl HostHeap {
                 host.device
                     .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                         Type: kind,
-                        NumDescriptors: BLOCK,
+                        NumDescriptors: block_size,
                         ..Default::default()
                     })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -3041,14 +3052,14 @@ impl HostHeap {
                     null_view(start);
                 }
                 let mut filled = 1;
-                while filled < BLOCK {
-                    let n = filled.min(BLOCK - filled);
+                while filled < block_size {
+                    let n = filled.min(block_size - filled);
                     host.device
                         .CopyDescriptorsSimple(n, at(filled), start, kind);
                     filled += n;
                 }
                 while done < end {
-                    let n = BLOCK.min(end - done);
+                    let n = block_size.min(end - done);
                     host.device
                         .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
@@ -3061,15 +3072,15 @@ impl HostHeap {
             if tsharp_start < total {
                 null_view(start);
                 let mut filled = 1;
-                while filled < BLOCK {
-                    let n = filled.min(BLOCK - filled);
+                while filled < block_size {
+                    let n = filled.min(block_size - filled);
                     host.device
                         .CopyDescriptorsSimple(n, at(filled), start, kind);
                     filled += n;
                 }
                 let mut done = tsharp_start;
                 while done < total {
-                    let n = BLOCK.min(total - done);
+                    let n = block_size.min(total - done);
                     host.device
                         .CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                     done += n;
@@ -8251,40 +8262,114 @@ mod tests {
                 .join()
                 .unwrap()
         );
-        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::core::{Interface, s};
+
+        // Native D3D12 descriptors are opaque. Read their contents through
+        // a real shader instead of comparing implementation-private bytes.
+        const SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=1)), UAV(u0)"
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() {
+    uint n;
+    src.GetDimensions(n);
+    dst.Store4(0, uint4(n, src.Load(0), src.Load(1020), src.Load(1024)));
+}
+"#;
+        let (buffer, data) = host.shared_buffer(1 << 16).unwrap();
+        let (out, result) = host.shared_buffer(256).unwrap();
         let index = heap.dynamic(1).unwrap();
-        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
-            let mut bytes = [0u8; 32];
-            crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
-        };
-        heap.raw_at(index, &buffer, 64, 1024);
-        let slot = bytes(heap.cpu(index)).expect("readable shader-visible descriptor");
-        // vkd3d-proton can tag non-shader-visible handles with metadata.
-        // Compare the staged copy with the same SRV created directly at
-        // the destination, without treating the staging handle as bytes.
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: 64 / 4,
-                    NumElements: 1024 / 4,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                },
-            },
-        };
-        // SAFETY: the buffer covers the view and no list uses this slot.
+        // SAFETY: the two mapped buffers, heap and device stay live until
+        // the private queue has completed every dispatch.
         unsafe {
-            host.device
-                .CreateShaderResourceView(&buffer, Some(&desc), heap.cpu(index))
-        };
-        assert_eq!(bytes(heap.cpu(index)), Some(slot), "copied as it was made");
-        heap.null_raw_at(index);
-        assert_ne!(bytes(heap.cpu(index)).unwrap(), slot, "another view since");
-        // SAFETY: a plain query.
-        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            for i in 0..(1 << 14) {
+                data.cast::<u32>().add(i).write(0x1234_0000 + i as u32);
+            }
+            let mut blob: Option<ID3DBlob> = None;
+            D3DCompile(
+                SOURCE.as_ptr().cast(), SOURCE.len(), s!("descriptor_test"),
+                None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut blob, None,
+            ).unwrap();
+            let blob = blob.unwrap();
+            let code = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize(),
+            );
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, code).unwrap();
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                },
+            ).unwrap();
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(
+                &D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                },
+            ).unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: heap.heap.GetGPUDescriptorHandleForHeapStart().ptr
+                    + u64::from(index) * u64::from(heap.step),
+            };
+            let run = |epoch: u64| {
+                result.cast::<[u32; 4]>().write([u32::MAX; 4]);
+                let allocator: ID3D12CommandAllocator = host.device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                    0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None,
+                ).unwrap();
+                list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootDescriptorTable(0, table);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, epoch).unwrap();
+                fence.SetEventOnCompletion(epoch, event).unwrap();
+                assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0);
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+                result.cast::<[u32; 4]>().read()
+            };
+
+            // Nonzero, distinguishable values detect a wrong offset or range.
+            let expected = [1024, 0x1234_0010, 0x1234_010f, 0];
+            heap.raw_at(index, &buffer, 64, 1024);
+            assert_eq!(run(1), expected, "staged SRV");
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 16,
+                        NumElements: 256,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(&buffer, Some(&desc), heap.cpu(index));
+            assert_eq!(run(2), expected, "direct SRV");
+            heap.null_raw_at(index);
+            assert_eq!(run(3)[1..], [0, 0, 0], "null SRV");
+            heap.raw_at(index, &buffer, 128, 1024);
+            assert_eq!(run(4), [1024, 0x1234_0020, 0x1234_011f, 0], "rewritten SRV");
+            CloseHandle(event).unwrap();
+            println!("DESCRIPTOR_SEMANTIC_PASS: four real dispatches");
+        }
     }
 
     /// A kept order handed out again: a new write leads, the walk's slots
@@ -8668,6 +8753,47 @@ mod tests {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// Small linear textures packed back-to-back inside a 4 KiB page (such as
+    /// 256-byte-aligned 1D building tint LUTs) have disjoint byte spans and
+    /// must not mark one another stale; genuine overlaps still replace only
+    /// the clashing textures.
+    #[test]
+    fn sub_page_contiguous_textures_coexist_without_false_eviction() {
+        let mut spans = Spans::default();
+        let at = 0xd_6249_8600u64;
+        // Back-to-back 256 B, 512 B, and 2560 B linear 1D textures sharing 4 KiB pages.
+        assert!(spans.note(1, at, at + 0x100, true).is_empty());
+        assert!(spans.note(2, at + 0x100, at + 0x300, true).is_empty());
+        assert!(spans.note(3, at + 0x300, at + 0xd00, true).is_empty());
+        assert!(spans.note(4, at + 0xd00, at + 0x1700, true).is_empty());
+        // A draw's view of an already-present 1D texture also coexists cleanly.
+        assert!(spans.note(5, at + 0x100, at + 0x300, false).is_empty());
+        assert_eq!(spans.by_slot.get(&5), Some(&(at + 0x100)));
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2, 3, 4, 5]);
+        // A sub-4 KiB texture ending right where a >= 4 KiB tiled texture starts coexists too.
+        let page = 0xd_7000_0000u64;
+        assert!(spans.note(10, page + 0x1000, page + 0x2d000, true).is_empty());
+        assert!(spans.note(11, page + 0x0f00, page + 0x1000, true).is_empty());
+        assert_eq!(spans.by_slot.get(&10), Some(&(page + 0x1000)));
+        assert_eq!(spans.by_slot.get(&11), Some(&(page + 0x0f00)));
+        // Genuine overlap: replacing slot 2/5 and reaching into slot 3 evicts only [2, 3, 5].
+        let mut stale = spans.note(6, at + 0x100, at + 0x400, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [2, 3, 5]);
+        assert_eq!(spans.by_slot.get(&1), Some(&at));
+        assert_eq!(spans.by_slot.get(&4), Some(&(at + 0xd00)));
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x100)));
+        // A new texture starting inside slot 4's bytes evicts slot 4 only.
+        assert_eq!(spans.note(7, at + 0xe00, at + 0xf00, true), [4]);
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x100)));
+        // A draw's view overlapping slot 6 is rejected without evicting slot 6.
+        assert!(spans.note(8, at + 0x200, at + 0x300, false).is_empty());
+        assert_eq!(spans.by_slot.get(&8), None);
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x100)));
     }
 
     /// A slot written with another texture leaves its old span; the same

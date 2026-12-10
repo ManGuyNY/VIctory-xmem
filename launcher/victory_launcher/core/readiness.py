@@ -11,8 +11,8 @@ precisely which setup/build/cache steps need to run again:
 - `prefix` (`local/prefix` Wine prefix + `system32` DLL sync against `deps/`)
 - `fsr4` (`deps/fsr4/` DLL presence + SHA-256 vs `FSR4`/`FSR4_FG`/`FSR4_DRIVER` pins)
 - `build` (`victory.exe` + `victory.source` vs git `HEAD` source id)
-- `shaders` (translated shaders + translator revision constants)
-- `warm` (warmed pipelines + `SHADOW_REVISION`/`DESCRIPTOR_ABI`/`RADV_BUILD_ID`)
+- `shaders` (translated shaders + translator revision constants & `VICTORY_SHADER_SOURCE_HASH`)
+- `warm` (warmed pipelines + `SHADOW_REVISION`/`DESCRIPTOR_ABI`/`RADV_BUILD_ID`/`VICTORY_SHADER_SOURCE_HASH`)
 """
 
 from __future__ import annotations
@@ -21,13 +21,19 @@ import hashlib
 import json
 import os
 import re
+import struct
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from victory_launcher.core.cache_status import CacheReport, inspect_cache
+from victory_launcher.core.cache_status import (
+    CacheReport,
+    detect_hwrt_shader_log_mtime,
+    detect_log_fingerprint_for_file,
+    inspect_cache,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 
 
@@ -98,21 +104,63 @@ class CacheRevisions:
     translator_version: str = ""
     fork_translator_revision: str = ""
     records_revision: str = ""
+    shader_source_hash: str = ""
     shadow_revision: str = ""
     descriptor_abi: str = ""
     radv_build_id: str = ""
+    hwrt_mode: str = ""
+
+    @property
+    def base_shader_key(self) -> str:
+        base = ""
+        if self.translator_version or self.fork_translator_revision or self.records_revision:
+            base = f"t{self.translator_version}-f{self.fork_translator_revision}-r{self.records_revision}"
+        if self.hwrt_mode:
+            return f"{base}+{self.hwrt_mode}" if base else self.hwrt_mode
+        return base
 
     @property
     def shader_key(self) -> str:
-        if not (self.translator_version or self.fork_translator_revision or self.records_revision):
+        base = self.base_shader_key
+        if self.shader_source_hash:
+            short = self.shader_source_hash[:16]
+            return f"{base}-h{short}" if base else f"h{short}"
+        return base
+
+    @property
+    def base_pipeline_key(self) -> str:
+        if not (self.base_shader_key or self.shadow_revision or self.descriptor_abi or self.radv_build_id):
             return ""
-        return f"t{self.translator_version}-f{self.fork_translator_revision}-r{self.records_revision}"
+        return f"{self.base_shader_key}|s{self.shadow_revision}|d{self.descriptor_abi}|m{self.radv_build_id}"
 
     @property
     def pipeline_key(self) -> str:
         if not (self.shader_key or self.shadow_revision or self.descriptor_abi or self.radv_build_id):
             return ""
         return f"{self.shader_key}|s{self.shadow_revision}|d{self.descriptor_abi}|m{self.radv_build_id}"
+
+
+def hwrt_shader_mode(doc: RunConfDocument | None) -> str:
+    """Return active HWRT translation mode matching `victory_shader::emit::hw_rt` / `hw_rt_lift`.
+
+    Returns `""` (standard software-RT), `"hwrt"` (`VICTORY_HW_RT=1`), or
+    `"hwrt-nolift"` (`VICTORY_HW_RT=1` with `VICTORY_HW_RT_LIFT=0`).
+    """
+    if doc is None:
+        return ""
+    hwrt_val, _ = doc.effective_value("VICTORY_HW_RT")
+    if hwrt_val != "1":
+        return ""
+    lift_val, _ = doc.effective_value("VICTORY_HW_RT_LIFT")
+    return "hwrt-nolift" if lift_val == "0" else "hwrt"
+
+
+def hdr_enabled_in_conf(doc: RunConfDocument | None) -> bool:
+    """Return True when `VICTORY_HDR=1` is active in `run.conf`."""
+    if doc is None:
+        return False
+    hdr_val, _ = doc.effective_value("VICTORY_HDR")
+    return hdr_val == "1"
 
 
 @dataclass
@@ -133,8 +181,237 @@ _FORK_REV_RE = re.compile(r"pub\s+const\s+FORK_TRANSLATOR_REVISION\s*:\s*u32\s*=
 _RECORDS_REV_RE = re.compile(r"pub\s+const\s+RECORDS_REVISION\s*:\s*u32\s*=\s*(\d+)")
 _SHADOW_REV_RE = re.compile(r'pub\s+const\s+SHADOW_REVISION\s*:\s*&str\s*=\s*"([^"]+)"')
 _DESC_ABI_RE = re.compile(r"const\s+DESCRIPTOR_ABI\s*:\s*u32\s*=\s*(\d+)")
+_SHADER_TOKEN_RE = re.compile(rb'//|/\*|"|r(?:#*"|#)|\'|[\t\n\x0c\r ]+')
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_VSH2_MAGIC = b"VSH2"
+_SHADER_HASH_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], str]] = {}
 
 STAMPS_REL = Path("local") / "cache" / ".xmemlauncher-stamps.json"
+
+
+def _strip_rust_comments_and_whitespace(text: bytes) -> bytes:
+    """Exact port of `crates/victory-shader/build.rs::code`."""
+    out = bytearray()
+    n = len(text)
+    i = 0
+    for m in _SHADER_TOKEN_RE.finditer(text):
+        start = m.start()
+        if start < i:
+            continue
+        if start > i:
+            out.extend(text[i:start])
+        tok = m.group(0)
+        b0 = tok[0]
+        if tok == b"//":
+            nl = text.find(b"\n", start + 2)
+            i = n if nl == -1 else nl
+            if out and out[-1] != 0x20:
+                out.append(0x20)
+        elif tok == b"/*":
+            depth = 1
+            j = start + 2
+            while j < n and depth > 0:
+                c = text[j]
+                if c == 0x2F and j + 1 < n and text[j + 1] == 0x2A:
+                    depth += 1
+                    j += 2
+                elif c == 0x2A and j + 1 < n and text[j + 1] == 0x2F:
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            i = j
+            if out and out[-1] != 0x20:
+                out.append(0x20)
+        elif b0 == 0x22:  # '"'
+            j = start + 1
+            while j < n:
+                c = text[j]
+                if c == 0x5C:  # '\\'
+                    j += 2
+                elif c == 0x22:
+                    j += 1
+                    break
+                else:
+                    j += 1
+            end = min(j, n)
+            out.extend(text[start:end])
+            i = end
+        elif b0 == 0x72:  # 'r' followed by '"' or '#'
+            prev = out[-1] if out else 0
+            if (65 <= prev <= 90) or (97 <= prev <= 122) or (48 <= prev <= 57) or prev == 95:
+                out.append(0x72)
+                i = start + 1
+                continue
+            j = start + 1
+            while j < n and text[j] == 0x23:
+                j += 1
+            if j >= n or text[j] != 0x22:
+                out.append(0x72)
+                i = start + 1
+                continue
+            hashes = j - (start + 1)
+            needle = b'"' + b"#" * hashes
+            found = text.find(needle, j + 1)
+            end = n if found == -1 else found + len(needle)
+            out.extend(text[start:end])
+            i = end
+        elif b0 == 0x27:  # "'"
+            nxt = text[start + 1] if start + 1 < n else None
+            if nxt == 0x5C:
+                pos2 = text.find(b"'", start + 2)
+                length = (pos2 - (start + 2) + 3) if pos2 != -1 else 1
+            elif nxt is not None and start + 2 < n and text[start + 2] == 0x27:
+                length = 3
+            else:
+                length = 1
+            end = min(start + length, n)
+            out.extend(text[start:end])
+            i = end
+        else:
+            if out and out[-1] != 0x20:
+                out.append(0x20)
+            i = m.end()
+    if i < n:
+        out.extend(text[i:])
+    return bytes(out)
+
+
+def compute_shader_source_hash(repo: Path) -> str:
+    """Compute the exact 32-hex `VICTORY_SHADER_SOURCE_HASH` from `crates/victory-shader/src`.
+
+    Matches `crates/victory-shader/build.rs` byte-for-byte (component-sorted `.rs` paths,
+    excluding `emit/by_hash.rs` and `emit/by_hash/*`, comment/whitespace stripped, 2-lane
+    64-bit FNV-1a). Results are memoized by `(rel_path, st_mtime_ns, st_size)`.
+    """
+    src_dir = repo / "crates" / "victory-shader" / "src"
+    if not src_dir.is_dir():
+        return ""
+    entries: list[tuple[tuple[str, ...], str, Path, int, int]] = []
+    try:
+        for path in src_dir.rglob("*.rs"):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(src_dir).parts
+            rel = "/".join(rel_parts)
+            if rel == "emit/by_hash.rs" or rel.startswith("emit/by_hash/"):
+                continue
+            st = path.stat()
+            entries.append((rel_parts, rel, path, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return ""
+    if not entries:
+        return ""
+    entries.sort(key=lambda item: item[0])
+    sig = tuple((rel, mtime_ns, size) for _, rel, _, mtime_ns, size in entries)
+    # Racy-mtime guard (same principle as git's index): never serve a memoized
+    # digest if any `.rs` file was touched within the last second, since
+    # coarse kernel filesystem timestamps can match across back-to-back writes
+    # of equal length.
+    newest_ns = max(mtime_ns for _, _, _, mtime_ns, _ in entries)
+    can_cache = newest_ns < (time.time_ns() - 1_000_000_000)
+    cache_key = str(src_dir)
+    if can_cache:
+        cached = _SHADER_HASH_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    mask = (1 << 64) - 1
+    prime = 0x0000_0100_0000_01B3
+    s0 = 0xCBF2_9CE4_8422_2325
+    s1 = 0x8422_2325_CBF2_9CE4
+    for _, rel, path, _, _ in entries:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b""
+        stripped = _strip_rust_comments_and_whitespace(raw)
+        for chunk in (rel.encode("utf-8"), struct.pack("<Q", len(stripped)), stripped):
+            for b in chunk:
+                s0 = ((s0 ^ b) * prime) & mask
+                s1 = ((s1 ^ (b ^ 0x9E)) * prime) & mask
+    digest = f"{s0:016x}{s1:016x}"
+    if can_cache:
+        _SHADER_HASH_CACHE[cache_key] = (sig, digest)
+    else:
+        _SHADER_HASH_CACHE.pop(cache_key, None)
+    return digest
+
+
+def inspect_shader_cache_source_hash(repo: Path) -> str:
+    """Sample the newest `VSH2` shader cache headers under `local/cache/shaders/` for `SOURCE`.
+
+    Returns the 32-hex `VICTORY_SHADER_SOURCE_HASH` embedded in the newest sampled `VSH2`
+    file, or `""` if no `VSH2` cache files exist. Bounded to a handful of files (< 5 ms).
+    """
+    shaders_dir = repo / "local" / "cache" / "shaders"
+    if not shaders_dir.is_dir():
+        return ""
+    subdirs: list[tuple[float, str]] = []
+    direct_files: list[tuple[float, str]] = []
+    try:
+        with os.scandir(shaders_dir) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        direct_files.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
+                except OSError:
+                    continue
+    except OSError:
+        return ""
+
+    candidates: list[tuple[float, str]] = []
+    if direct_files:
+        direct_files.sort(key=lambda item: item[0], reverse=True)
+        candidates.extend(direct_files[:8])
+
+    subdirs.sort(key=lambda item: item[0], reverse=True)
+    for _, sub_path in subdirs[:4]:
+        sub_files: list[tuple[float, str]] = []
+        try:
+            with os.scandir(sub_path) as it:
+                for entry in it:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            sub_files.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+        sub_files.sort(key=lambda item: item[0], reverse=True)
+        candidates.extend(sub_files[:8])
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, file_path in candidates:
+        try:
+            with open(file_path, "rb") as fh:
+                hdr = fh.read(40)
+        except OSError:
+            continue
+        if len(hdr) != 40 or hdr[:4] != _VSH2_MAGIC:
+            continue
+        if struct.unpack("<I", hdr[4:8])[0] != 32:
+            continue
+        source = hdr[8:40].decode("ascii", errors="ignore")
+        if _HEX32_RE.match(source):
+            return source
+    return ""
+
+
+def _strip_hash_from_shader_key(shader_key: str) -> str:
+    """Drop the trailing `-h<hex>` segment from a shader key, if present."""
+    head, sep, tail = shader_key.rpartition("-h")
+    if sep and tail and all(c in "0123456789abcdef" for c in tail):
+        return head
+    return shader_key
+
+
+def _is_legacy_pipeline_key(pipeline_key: str) -> bool:
+    """Return True if a stored pipeline key predates `-h<shader_source_hash>`."""
+    shader_part = pipeline_key.split("|", 1)[0]
+    return bool(shader_part) and _strip_hash_from_shader_key(shader_part) == shader_part
 
 
 def _file_sha256(path: Path) -> str:
@@ -243,6 +520,18 @@ def find_installed_radv_so(repo: Path) -> Path | None:
     mesa_inst = repo / "deps" / "mesa-inst"
     if not mesa_inst.is_dir():
         return None
+    # Prefer the exact library path named by Mesa's installed ICD JSON (#950).
+    icd_json = mesa_inst / "share" / "vulkan" / "icd.d" / "radeon_icd.x86_64.json"
+    if icd_json.is_file():
+        try:
+            data = json.loads(icd_json.read_text(encoding="utf-8", errors="replace"))
+            lib = str((data.get("ICD") or {}).get("library_path", "") or "").strip()
+            if lib:
+                cand = Path(lib) if Path(lib).is_absolute() else (icd_json.parent / lib).resolve()
+                if cand.is_file():
+                    return cand
+        except (OSError, ValueError, TypeError):
+            pass
     for rel in (
         Path("lib64") / "libvulkan_radeon.so",
         Path("lib") / "x86_64-linux-gnu" / "libvulkan_radeon.so",
@@ -257,7 +546,12 @@ def find_installed_radv_so(repo: Path) -> Path | None:
     return None
 
 
-def parse_cache_revisions(repo: Path, pins: SetupPins | None = None) -> CacheRevisions:
+def parse_cache_revisions(
+    repo: Path,
+    pins: SetupPins | None = None,
+    *,
+    hwrt_mode: str = "",
+) -> CacheRevisions:
     """Parse translator and pipeline cache revision constants from the checked-out source."""
     setup_pins = pins if pins is not None else parse_setup_pins(repo)
 
@@ -276,10 +570,57 @@ def parse_cache_revisions(repo: Path, pins: SetupPins | None = None) -> CacheRev
         translator_version=_find(Path("crates/victory-shader/src/lib.rs"), _TRANSLATOR_VER_RE),
         fork_translator_revision=_find(Path("crates/victory-shader/src/fork.rs"), _FORK_REV_RE),
         records_revision=_find(Path("crates/victory-shader/src/emit/shader.rs"), _RECORDS_REV_RE),
+        shader_source_hash=compute_shader_source_hash(repo),
         shadow_revision=_find(Path("crates/victory-gpu/src/pipeline/known.rs"), _SHADOW_REV_RE),
         descriptor_abi=_find(Path("crates/victory-gpu/src/pipeline/known.rs"), _DESC_ABI_RE),
         radv_build_id=setup_pins.radv_build_id,
+        hwrt_mode=hwrt_mode,
     )
+
+
+def protected_pipeline_folders_for_checkout(
+    repo: Path,
+    *,
+    pins: SetupPins | None = None,
+    stamps: LauncherCacheStamps | None = None,
+) -> dict[str, str]:
+    """Return `{folder_name: reason}` for current-checkout standard and HWRT pipeline caches."""
+    setup_pins = pins if pins is not None else parse_setup_pins(repo)
+    loaded = stamps if stamps is not None else load_cache_stamps(repo)
+    protected: dict[str, str] = {}
+    for mode, label in (
+        ("", "Standard cache for this checkout"),
+        ("hwrt", "HWRT cache for this checkout"),
+        ("hwrt-nolift", "HWRT (no-lift) cache for this checkout"),
+    ):
+        revs = parse_cache_revisions(repo, setup_pins, hwrt_mode=mode)
+        for key in (revs.pipeline_key, revs.base_pipeline_key):
+            if not key:
+                continue
+            folder_name = loaded.known_pipeline_folders.get(key, "")
+            if folder_name:
+                protected.setdefault(folder_name, label)
+                break
+    return protected
+
+
+def preferred_pipeline_folder_for_doc(
+    repo: Path,
+    doc: RunConfDocument | None,
+    *,
+    pins: SetupPins | None = None,
+    stamps: LauncherCacheStamps | None = None,
+) -> str:
+    """Return the recorded pipeline cache folder name for `doc`'s active mode, if any."""
+    setup_pins = pins if pins is not None else parse_setup_pins(repo)
+    loaded = stamps if stamps is not None else load_cache_stamps(repo)
+    mode = hwrt_shader_mode(doc)
+    revs = parse_cache_revisions(repo, setup_pins, hwrt_mode=mode)
+    if revs.pipeline_key and revs.pipeline_key in loaded.known_pipeline_folders:
+        return loaded.known_pipeline_folders[revs.pipeline_key]
+    if revs.base_pipeline_key and revs.base_pipeline_key in loaded.known_pipeline_folders:
+        return loaded.known_pipeline_folders[revs.base_pipeline_key]
+    return ""
 
 
 def load_cache_stamps(repo: Path) -> LauncherCacheStamps:
@@ -342,18 +683,74 @@ def save_cache_stamps(repo: Path, stamps: LauncherCacheStamps) -> None:
         return
 
 
+def _resolve_hwrt_mode(repo: Path, doc: RunConfDocument | None, hwrt_mode: str = "") -> str:
+    if hwrt_mode:
+        return hwrt_mode
+    if doc is not None:
+        return hwrt_shader_mode(doc)
+    try:
+        return hwrt_shader_mode(RunConfDocument.load(repo))
+    except OSError:
+        return ""
+
+
+def snapshot_mode_stamps(
+    repo: Path,
+    readiness: ReadinessReport | None,
+    *,
+    doc: RunConfDocument | None = None,
+    hwrt_mode: str = "",
+) -> None:
+    """Record currently-valid cache stamps for the active mode before switching `VICTORY_HW_RT`."""
+    if readiness is None:
+        return
+    stamps = load_cache_stamps(repo)
+    pins = parse_setup_pins(repo)
+    mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
+    revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
+    changed = False
+
+    if readiness.cache.shaders_translated and not readiness.shaders_stale and revs.shader_key:
+        if revs.shader_key not in stamps.known_shader_keys:
+            stamps.known_shader_keys.append(revs.shader_key)
+            changed = True
+        if stamps.last_shader_key != revs.shader_key:
+            stamps.last_shader_key = revs.shader_key
+            changed = True
+    active = readiness.cache.active_folder
+    if (
+        readiness.cache.pipelines_warmed
+        and active is not None
+        and not readiness.warm_stale
+        and not readiness.mesa_stale
+        and revs.pipeline_key
+    ):
+        if stamps.known_pipeline_folders.get(revs.pipeline_key) != active.name:
+            stamps.known_pipeline_folders[revs.pipeline_key] = active.name
+            changed = True
+        if stamps.last_pipeline_key != revs.pipeline_key:
+            stamps.last_pipeline_key = revs.pipeline_key
+            changed = True
+
+    if changed:
+        save_cache_stamps(repo, stamps)
+
+
 def snapshot_stamps_before_checkout(
     repo: Path,
     readiness: ReadinessReport | None,
     *,
     predicted_steps: Sequence[str] = (),
     now: float | None = None,
+    doc: RunConfDocument | None = None,
+    hwrt_mode: str = "",
 ) -> None:
     """Record currently-valid cache revisions and checkout timestamp before revert/return/pull."""
     ts = time.time() if now is None else now
     stamps = load_cache_stamps(repo)
     pins = parse_setup_pins(repo)
-    revs = parse_cache_revisions(repo, pins)
+    mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
+    revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
 
     if readiness is not None:
         if readiness.cache.shaders_translated and not readiness.shaders_stale and revs.shader_key:
@@ -379,11 +776,19 @@ def snapshot_stamps_before_checkout(
     save_cache_stamps(repo, stamps)
 
 
-def record_completed_step_stamp(repo: Path, step_id: str, cache: CacheReport | None = None) -> None:
+def record_completed_step_stamp(
+    repo: Path,
+    step_id: str,
+    cache: CacheReport | None = None,
+    *,
+    doc: RunConfDocument | None = None,
+    hwrt_mode: str = "",
+) -> None:
     """Update stamps after a setup/shader/warm step finishes with exit code 0."""
     stamps = load_cache_stamps(repo)
     pins = parse_setup_pins(repo)
-    revs = parse_cache_revisions(repo, pins)
+    mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
+    revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
 
     if step_id == "setup":
         for s in ("sdk", "dlls", "mesa", "vkd3d", "prefix"):
@@ -395,7 +800,16 @@ def record_completed_step_stamp(repo: Path, step_id: str, cache: CacheReport | N
         if revs.shader_key not in stamps.known_shader_keys:
             stamps.known_shader_keys.append(revs.shader_key)
         stamps.last_shader_key = revs.shader_key
+        report = cache if cache is not None else inspect_cache(repo)
+        recorded_folder = stamps.known_pipeline_folders.get(revs.pipeline_key, "")
+        has_warm_for_key = bool(
+            recorded_folder
+            and any(f.name == recorded_folder and f.pso_count > 0 for f in report.pipeline_folders)
+        )
+        if revs.pipeline_key and not has_warm_for_key:
+            stamps.pending_setup_steps["warm"] = time.time()
     elif step_id == "warm" and revs.pipeline_key:
+        # Always inspect without preferred_active_folder so a freshly warmed mode folder is detected.
         report = cache if cache is not None else inspect_cache(repo)
         if report.active_folder is not None and report.active_folder.pso_count > 0:
             stamps.known_pipeline_folders[revs.pipeline_key] = report.active_folder.name
@@ -439,6 +853,8 @@ class ReadinessReport:
     shaders_reason: str = ""
     warm_stale: bool = False
     warm_reason: str = ""
+    hwrt_enabled: bool = False
+    hdr_enabled: bool = False
 
     @property
     def can_play(self) -> bool:
@@ -558,15 +974,38 @@ def inspect_readiness(
     *,
     expected_source_id: str = "",
     cache: CacheReport | None = None,
+    gamescope_hdr: bool = False,
+    game_dir_valid: bool | None = None,
 ) -> ReadinessReport:
     """Build a complete setup, driver, binary, and cache freshness checklist (read-only)."""
-    cache_report = cache if cache is not None else inspect_cache(repo)
     pins = parse_setup_pins(repo)
-    revs = parse_cache_revisions(repo, pins)
     stamps = load_cache_stamps(repo)
+    hwrt_mode = hwrt_shader_mode(doc)
+    hwrt_enabled = bool(hwrt_mode)
+    hdr_enabled = hdr_enabled_in_conf(doc) or gamescope_hdr
+    revs = parse_cache_revisions(repo, pins, hwrt_mode=hwrt_mode)
+    protected_folders = protected_pipeline_folders_for_checkout(repo, pins=pins, stamps=stamps)
+    preferred_folder = preferred_pipeline_folder_for_doc(repo, doc, pins=pins, stamps=stamps)
+    cache_report = (
+        cache
+        if cache is not None
+        else inspect_cache(
+            repo,
+            protected_folders=protected_folders,
+            preferred_active_folder=preferred_folder,
+        )
+    )
 
     game_dir = doc.explicit.get("GAME", "")
-    game_dir_valid = bool(game_dir) and (Path(game_dir).expanduser() / "game_scarlett_master.exe").is_file()
+    is_portal_game_dir = game_dir.startswith("/run/flatpak/doc/") or game_dir == "/run/flatpak/doc"
+    if game_dir_valid is None:
+        game_dir_valid = (
+            bool(game_dir)
+            and not is_portal_game_dir
+            and (Path(game_dir).expanduser() / "game_scarlett_master.exe").is_file()
+        )
+    elif is_portal_game_dir:
+        game_dir_valid = False
 
     deps = repo / "deps"
     sys32 = repo / "local" / "prefix" / "drive_c" / "windows" / "system32"
@@ -630,15 +1069,28 @@ def inspect_readiness(
     if mesa_icd_exists and pins.has_setup_sh:
         expected_mesa_stamp = compute_patch_stamp(repo, "mesa", pins.mesa_ref)
         mesa_stamp_file = deps / "mesa" / ".git" / "um-stamp"
+        mesa_inst_stamp = deps / "mesa-inst" / ".um-stamp"
         radv_so = find_installed_radv_so(repo)
         if expected_mesa_stamp and mesa_stamp_file.is_file():
             try:
                 actual_stamp = mesa_stamp_file.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 actual_stamp = ""
+            installed_stamp = ""
+            if mesa_inst_stamp.is_file():
+                try:
+                    installed_stamp = mesa_inst_stamp.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    installed_stamp = ""
             if actual_stamp and actual_stamp != expected_mesa_stamp.strip():
                 mesa_stale = True
                 mesa_reason = "patches/mesa.patch or Mesa version changed — rebuild patched Mesa (./setup.sh mesa)."
+            elif installed_stamp:
+                # Prefer setup.sh's post-install `.um-stamp` over `libvulkan_radeon.so`
+                # mtime, which `meson install` preserves via `shutil.copy2` (#950).
+                if installed_stamp != expected_mesa_stamp.strip():
+                    mesa_stale = True
+                    mesa_reason = "Mesa source was updated after the last install — finish ./setup.sh mesa."
             elif radv_so is not None and _safe_mtime(mesa_stamp_file) > _safe_mtime(radv_so) + 2.0:
                 mesa_stale = True
                 mesa_reason = "Mesa source was updated after the last install — finish ./setup.sh mesa."
@@ -723,7 +1175,59 @@ def inspect_readiness(
     # --- 7. Translated shaders staleness ---
     shaders_stale = False
     shaders_reason = ""
-    if cache_report.shaders_translated and revs.shader_key and stamps.last_shader_key:
+    disk_shader_source_hash = (
+        inspect_shader_cache_source_hash(repo) if cache_report.shaders_translated else ""
+    )
+    hwrt_shader_log_mtime = detect_hwrt_shader_log_mtime(repo) if hwrt_enabled else 0.0
+    hwrt_shaders_known = (
+        bool(revs.shader_key and revs.shader_key in stamps.known_shader_keys)
+        or bool(
+            disk_shader_source_hash
+            and disk_shader_source_hash == revs.shader_source_hash
+            and revs.base_shader_key
+            and revs.base_shader_key in stamps.known_shader_keys
+        )
+    )
+    hwrt_shaders_external = bool(
+        hwrt_enabled and hwrt_shader_log_mtime > 0 and hwrt_shader_log_mtime > stamps.checkout_changed_at
+    )
+    if cache_report.shaders_translated and revs.shader_source_hash and disk_shader_source_hash:
+        if disk_shader_source_hash != revs.shader_source_hash:
+            shaders_stale = True
+            shaders_reason = (
+                f"Translated shader cache on disk ({disk_shader_source_hash[:12]}) does not match "
+                f"current translator source ({revs.shader_source_hash[:12]}) — re-run ./run.sh shaders."
+            )
+        elif hwrt_enabled and not hwrt_shaders_known and not hwrt_shaders_external:
+            shaders_stale = True
+            shaders_reason = (
+                "Hardware ray tracing (VICTORY_HW_RT=1) needs HWRT shader translations — "
+                "run ./run.sh shaders."
+            )
+        elif (
+            revs.base_shader_key
+            and stamps.last_shader_key
+            and _strip_hash_from_shader_key(stamps.last_shader_key) != revs.base_shader_key
+            and revs.shader_key not in stamps.known_shader_keys
+            and revs.base_shader_key not in stamps.known_shader_keys
+        ):
+            ran_externally = (
+                stamps.checkout_changed_at > 0
+                and _newest_glob_mtime(repo / "local" / "run", "shaders-*.log") > stamps.checkout_changed_at + 1.0
+            )
+            if not ran_externally:
+                shaders_stale = True
+                shaders_reason = (
+                    f"Shader translator revision changed ({stamps.last_shader_key} → {revs.shader_key}) — "
+                    "re-run ./run.sh shaders."
+                )
+    elif cache_report.shaders_translated and hwrt_enabled and not hwrt_shaders_known and not hwrt_shaders_external:
+        shaders_stale = True
+        shaders_reason = (
+            "Hardware ray tracing (VICTORY_HW_RT=1) needs HWRT shader translations — "
+            "run ./run.sh shaders."
+        )
+    elif cache_report.shaders_translated and revs.shader_key and stamps.last_shader_key:
         if revs.shader_key not in stamps.known_shader_keys:
             # Clear automatically if the user already ran `./run.sh shaders` in a terminal after checkout.
             ran_externally = (
@@ -742,6 +1246,61 @@ def inspect_readiness(
     warm_reason = ""
     active_folder = cache_report.active_folder
     if cache_report.pipelines_warmed and active_folder is not None:
+        recorded_folder = stamps.known_pipeline_folders.get(revs.pipeline_key, "") if revs.pipeline_key else ""
+        if (
+            not recorded_folder
+            and disk_shader_source_hash
+            and disk_shader_source_hash == revs.shader_source_hash
+            and revs.base_pipeline_key
+        ):
+            recorded_folder = stamps.known_pipeline_folders.get(revs.base_pipeline_key, "")
+        folder_still_exists = bool(
+            recorded_folder
+            and any(f.name == recorded_folder and f.pso_count > 0 for f in cache_report.pipeline_folders)
+        )
+        known_other_folders = set(stamps.known_pipeline_folders.values())
+        warm_since = max(stamps.checkout_changed_at, stamps.pending_setup_steps.get("warm", 0.0))
+        warm_ran_externally = (
+            warm_since > 0
+            and not mesa_stale
+            and (
+                (
+                    active_folder.name not in known_other_folders
+                    and active_folder.last_modified > warm_since + 1.0
+                )
+                or _newest_glob_mtime(repo / "local" / "run", "warm-*.log") > warm_since + 1.0
+            )
+        )
+        hwrt_warm_external = False
+        if hwrt_enabled and not folder_still_exists and not shaders_stale and not mesa_stale:
+            std_revs = parse_cache_revisions(repo, pins, hwrt_mode="")
+            std_folders = {
+                stamps.known_pipeline_folders.get(k, "")
+                for k in (std_revs.pipeline_key, std_revs.base_pipeline_key)
+                if k
+            }
+            std_folders.discard("")
+            run_dir = repo / "local" / "run"
+            if run_dir.is_dir():
+                try:
+                    warm_logs = sorted(run_dir.glob("warm-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+                except OSError:
+                    warm_logs = []
+                min_warm_mtime = max(warm_since, hwrt_shader_log_mtime - 1.0)
+                for wl in warm_logs[:3]:
+                    wl_mtime = _safe_mtime(wl)
+                    if wl_mtime <= min_warm_mtime:
+                        continue
+                    fp = detect_log_fingerprint_for_file(wl)
+                    if not fp:
+                        continue
+                    for folder in cache_report.pipeline_folders:
+                        if folder.key_hash == fp and folder.pso_count > 0 and folder.name not in std_folders:
+                            hwrt_warm_external = True
+                            break
+                    if hwrt_warm_external:
+                        break
+
         if mesa_radv_id_stale:
             warm_stale = True
             warm_reason = "RADV_BUILD_ID changed — rebuild Mesa and re-run ./run.sh warm."
@@ -751,35 +1310,57 @@ def inspect_readiness(
                 f"Pipeline shadow revision changed ({revs.shadow_revision} not in {active_folder.name}) — "
                 "re-run ./run.sh warm."
             )
-        elif revs.pipeline_key and stamps.last_pipeline_key:
-            recorded_folder = stamps.known_pipeline_folders.get(revs.pipeline_key, "")
-            folder_still_exists = bool(
-                recorded_folder
-                and any(f.name == recorded_folder and f.pso_count > 0 for f in cache_report.pipeline_folders)
+        elif "warm" in stamps.pending_setup_steps and not folder_still_exists and not warm_ran_externally:
+            warm_stale = True
+            warm_reason = (
+                "Hardware ray tracing (VICTORY_HW_RT=1) uses its own GPU pipeline cache — run ./run.sh warm."
+                if hwrt_enabled
+                else "Shaders were re-translated for a new translator key — re-run ./run.sh warm."
             )
-            if not folder_still_exists:
-                known_other_folders = set(stamps.known_pipeline_folders.values())
-                ran_externally = (
-                    stamps.checkout_changed_at > 0
-                    and not mesa_stale
-                    and (
-                        (
-                            active_folder.name not in known_other_folders
-                            and active_folder.last_modified > stamps.checkout_changed_at + 1.0
-                        )
-                        or _newest_glob_mtime(repo / "local" / "run", "warm-*.log")
-                        > stamps.checkout_changed_at + 1.0
-                    )
+        elif shaders_stale and not folder_still_exists:
+            warm_stale = True
+            warm_reason = (
+                "Hardware ray tracing (VICTORY_HW_RT=1) needs HWRT shaders and pipeline warming — "
+                "run ./run.sh shaders and ./run.sh warm."
+                if hwrt_enabled
+                else "Shader translator source changed — re-run ./run.sh shaders and ./run.sh warm."
+            )
+        elif hwrt_enabled and not folder_still_exists and not hwrt_warm_external:
+            warm_stale = True
+            warm_reason = (
+                "Hardware ray tracing (VICTORY_HW_RT=1) uses its own GPU pipeline cache — run ./run.sh warm."
+            )
+        elif revs.pipeline_key and stamps.last_pipeline_key and not folder_still_exists:
+            legacy_match = (
+                bool(disk_shader_source_hash)
+                and disk_shader_source_hash == revs.shader_source_hash
+                and _is_legacy_pipeline_key(stamps.last_pipeline_key)
+                and stamps.last_pipeline_key == revs.base_pipeline_key
+            )
+            if not legacy_match and not warm_ran_externally:
+                warm_stale = True
+                warm_reason = (
+                    "Shader translator or RADV pipeline key changed on this commit — "
+                    "re-run ./run.sh warm."
                 )
-                if not ran_externally:
-                    warm_stale = True
-                    warm_reason = (
-                        "Shader translator or RADV pipeline key changed on this commit — "
-                        "re-run ./run.sh warm."
-                    )
 
     # --- Assemble granular checklist items ---
     items: list[ReadinessItem] = []
+
+    # 0. Broken HDR warning (surface prominently when enabled in run.conf or Gamescope)
+    if hdr_enabled:
+        items.append(
+            ReadinessItem(
+                step_id="disable_hdr",
+                title="HDR Output (Broken)",
+                status=StepStatus.WARNING,
+                summary=(
+                    "HDR is currently broken — it does not work and prevents the game from booting. "
+                    "Disable HDR before playing."
+                ),
+                action_label="Disable HDR",
+            )
+        )
 
     # 1. Game dump
     if game_dir_valid:
@@ -1002,11 +1583,12 @@ def inspect_readiness(
         )
 
     # 5. Shaders
+    shader_mode_suffix = " (HWRT)" if hwrt_enabled else ""
     if not cache_report.shaders_translated:
         items.append(
             ReadinessItem(
                 step_id="shaders",
-                title="Translated Shaders",
+                title=f"Translated Shaders{shader_mode_suffix}",
                 status=StepStatus.NEEDS_ACTION,
                 summary="Shaders have not been translated yet. Run './run.sh shaders' once.",
                 action_label="Translate Shaders",
@@ -1016,7 +1598,7 @@ def inspect_readiness(
         items.append(
             ReadinessItem(
                 step_id="shaders",
-                title="Translated Shaders",
+                title=f"Translated Shaders{shader_mode_suffix}",
                 status=StepStatus.NEEDS_ACTION,
                 summary=shaders_reason,
                 action_label="Translate Shaders",
@@ -1026,10 +1608,11 @@ def inspect_readiness(
         items.append(
             ReadinessItem(
                 step_id="shaders",
-                title="Translated Shaders",
+                title=f"Translated Shaders{shader_mode_suffix}",
                 status=StepStatus.OK,
                 summary=(
                     f"{cache_report.shader_file_count:,} cached shader files"
+                    + (" · HWRT ready" if hwrt_enabled else "")
                     + (
                         " · known-shaders.bin present"
                         if cache_report.known_shaders_exists
@@ -1044,7 +1627,7 @@ def inspect_readiness(
         items.append(
             ReadinessItem(
                 step_id="warm",
-                title="Warmed GPU Pipelines",
+                title=f"Warmed GPU Pipelines{shader_mode_suffix}",
                 status=StepStatus.WARNING,
                 summary=(
                     "No warmed pipeline cache found yet. Run './run.sh warm' (or first './run.sh play' will learn "
@@ -1057,7 +1640,7 @@ def inspect_readiness(
         items.append(
             ReadinessItem(
                 step_id="warm",
-                title="Warmed GPU Pipelines",
+                title=f"Warmed GPU Pipelines{shader_mode_suffix}",
                 status=StepStatus.WARNING,
                 summary=warm_reason,
                 action_label="Warm Pipelines",
@@ -1067,7 +1650,7 @@ def inspect_readiness(
         items.append(
             ReadinessItem(
                 step_id="warm",
-                title="Warmed GPU Pipelines",
+                title=f"Warmed GPU Pipelines{shader_mode_suffix}",
                 status=StepStatus.OK,
                 summary=f"{active_folder.pso_count:,} compiled pipelines ready in active cache ({active_folder.key_hash}).",
             )
@@ -1105,4 +1688,6 @@ def inspect_readiness(
         shaders_reason=shaders_reason,
         warm_stale=warm_stale,
         warm_reason=warm_reason,
+        hwrt_enabled=hwrt_enabled,
+        hdr_enabled=hdr_enabled,
     )

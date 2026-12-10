@@ -22,6 +22,7 @@ from victory_launcher.core.commands import (
     profile_dir_path,
     run_script_command,
     setup_script_command,
+    wrap_nix_shell,
 )
 from victory_launcher.core.diagnostics import (
     FLUXER_NOTE,
@@ -42,6 +43,7 @@ from victory_launcher.core.install import (
     is_immutable_os,
     is_newer,
     parse_install_first,
+    parse_outdated_modules,
     read_checkout_launcher_version,
     reinstall_launcher_command,
 )
@@ -53,13 +55,15 @@ from victory_launcher.core.launcher_config import (
 from victory_launcher.core.readiness import (
     ReadinessReport,
     inspect_readiness,
+    preferred_pipeline_folder_for_doc,
+    protected_pipeline_folders_for_checkout,
     record_completed_step_stamp,
+    snapshot_mode_stamps,
     snapshot_stamps_before_checkout,
 )
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import (
-    UPDATE_CHECK_INTERVAL_SECS,
     UpdateState,
     UpdateStatus,
     should_recheck_updates_after_scope_change,
@@ -142,6 +146,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._host_immutable = False
         self._missing_programs: tuple[list[str], list[str]] = ([], [])
         self._task_install_first: list[str] = []
+        self._outdated_modules: dict[str, str] = {}
         self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
@@ -204,7 +209,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_build_env_changed=self._on_build_env_changed,
             on_install_missing=self._install_missing_programs,
             on_create_distrobox=self._create_distrobox,
+            on_nix_shell_changed=self._on_nix_shell_changed,
         )
+        self._prepare.set_nix_shell(self._cfg.nix_shell_file)
         self._gamescope = GamescopePage(on_changed=self._on_gamescope_changed)
         self._gamescope.load_options(GamescopeOptions.from_mapping(self._cfg.gamescope))
         self._cache = CachePage(
@@ -247,10 +254,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.detect_gamescope_async()
         self.trigger_update_check(silent_if_ok=True)
 
-        # Periodic automatic update check (every 10 min) + live scope poller.
-        self._timers.append(
-            GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL_SECS, self._on_periodic_update_tick)
-        )
+        # Live scope poller only (no periodic background update polling during gameplay).
         self._timers.append(
             GLib.timeout_add_seconds(SCOPE_POLL_INTERVAL_SECS, self._on_scope_poll_tick)
         )
@@ -293,8 +297,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.select_section("settings")
         self._settings.focus_search()
 
-    def toast(self, message: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast(title=message))
+    def toast(self, message: str, *, button_label: str = "", action_name: str = "") -> None:
+        toast = Adw.Toast(title=message)
+        if button_label and action_name:
+            toast.set_button_label(button_label)
+            toast.set_action_name(action_name)
+        self.toast_overlay.add_toast(toast)
 
     # --- Sidebar Navigation ---
 
@@ -354,6 +362,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _set_repo_path(self, path: Path) -> None:
+        if host.is_flatpak_portal_path(path):
+            self.toast(
+                "Flatpak could not resolve that folder's host path (/run/flatpak/doc/…). "
+                "Grant filesystem access in Flatseal or move the repo into your home folder."
+            )
+            return
         ok, msg = validate_repo_dir(path)
         if not ok:
             self.toast(msg)
@@ -378,10 +392,17 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _set_game_dir(self, path: Path) -> None:
-        if not (path / "game_scarlett_master.exe").is_file():
+        if host.is_flatpak_portal_path(path):
+            self.toast(
+                "Flatpak returned a sandbox-only path (/run/flatpak/doc/…) that run.sh cannot use. "
+                "Set GAME=/real/host/path in run.conf or grant folder access in Flatseal."
+            )
+            return
+        if not host.check_game_dir(str(path)):
             self.toast("That folder does not contain game_scarlett_master.exe.")
             return
-        self._save_run_conf_edits({"GAME": str(path.resolve())})
+        resolved = path if host.in_flatpak() and not path.exists() else path.resolve()
+        self._save_run_conf_edits({"GAME": str(resolved)})
 
     def open_profile_dir(self) -> None:
         if self._repo is None:
@@ -413,13 +434,31 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cache.set_scanning()
         saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
         cached_heads = dict(self._remote_branch_heads.get(str(repo), {}))
+        doc = self._doc
+        gamescope_hdr = bool(self._gamescope.options.enabled and self._gamescope.options.hdr)
 
         def _worker() -> None:
             expected_id = host.query_expected_source_id(repo)
-            cache = inspect_cache(repo)
             if completed_step:
-                record_completed_step_stamp(repo, completed_step, cache=cache)
-            readiness = inspect_readiness(repo, self._doc, expected_source_id=expected_id, cache=cache)
+                raw_cache = inspect_cache(repo) if completed_step == "warm" else None
+                record_completed_step_stamp(repo, completed_step, cache=raw_cache, doc=doc)
+            protected = protected_pipeline_folders_for_checkout(repo)
+            preferred = preferred_pipeline_folder_for_doc(repo, doc)
+            cache = inspect_cache(
+                repo,
+                protected_folders=protected,
+                preferred_active_folder=preferred,
+            )
+            game_dir = doc.explicit.get("GAME", "")
+            game_dir_ok = host.check_game_dir(game_dir)
+            readiness = inspect_readiness(
+                repo,
+                doc,
+                expected_source_id=expected_id,
+                cache=cache,
+                gamescope_hdr=gamescope_hdr,
+                game_dir_valid=game_dir_ok,
+            )
             history = host.query_version_history(repo, saved_return_branch=saved_branch)
             catalog = host.query_branch_catalog(
                 repo,
@@ -489,6 +528,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     def _save_run_conf_edits(self, edits: dict[str, str | None]) -> None:
         if self._repo is None or self._doc is None:
             return
+        if "VICTORY_HW_RT" in edits or "VICTORY_HW_RT_LIFT" in edits:
+            snapshot_mode_stamps(self._repo, self._readiness, doc=self._doc)
         try:
             wrote = self._doc.save_changes(edits)
         except OSError as exc:
@@ -496,7 +537,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return
         self._settings.load_document(self._doc)
         if wrote:
-            self.toast("Saved changes to run.conf.")
+            if edits.get("VICTORY_HDR") == "1":
+                self.toast("Saved run.conf — warning: HDR is currently broken and prevents the game from booting.")
+            elif "VICTORY_HW_RT" in edits:
+                mode_label = "Software RT fallback" if edits.get("VICTORY_HW_RT") == "0" else "Hardware RT"
+                self.toast(f"Saved {mode_label} — check Setup & Readiness on Play & Status if shaders/warm are needed.")
+            else:
+                self.toast("Saved changes to run.conf.")
         else:
             self.toast("run.conf already matched — no changes written.")
         self.refresh_all()
@@ -524,6 +571,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 self._cfg.save()
         self._prepare.set_distroboxes(containers, selected=selected, use_distrobox=use_db)
         return GLib.SOURCE_REMOVE
+
+    def _on_nix_shell_changed(self, value: str) -> None:
+        self._cfg.nix_shell_file = value.strip()
+        self._cfg.save()
+        self._show_missing_programs()
+        self.toast("Nix shell preference saved.")
 
     def _on_build_env_changed(self, use_distrobox: bool, container_name: str) -> None:
         self._cfg.use_distrobox_for_build = use_distrobox
@@ -590,6 +643,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast("A game or build task is already running.")
             return
 
+        if self._cfg.nix_shell_file and step_id:
+            cmd = wrap_nix_shell(cmd, self._cfg.nix_shell_file)
+
         self._active_step_id = step_id
         self._task_install_first = []
         banner = f"\n=== Starting {label} ===\n"
@@ -608,7 +664,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._sync_running_ui()
 
     def _append_task_output(self, line: str) -> bool:
-        if "install first:" in line:
+        if "install first:" in line or "does not satisfy requirement)" in line:
             self._task_install_first.append(line)
         self._dashboard.append_log(line)
         self._prepare.append_log(line)
@@ -625,16 +681,20 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         if self._task_install_first:
             self._missing_programs = parse_install_first(self._task_install_first)
+            self._outdated_modules = parse_outdated_modules(
+                self._task_install_first, self._missing_programs[1]
+            )
             self._task_install_first = []
             self._show_missing_programs()
             if code != 0:
                 self.select_section("prepare")
-                self.toast("Setup needs a few programs first — see Missing Programs.")
+                self.toast("Setup dependencies need installation or updates — see Setup Dependencies.")
                 self._queued_steps.clear()
                 self.refresh_all()
                 return GLib.SOURCE_REMOVE
         elif code == 0 and "Setup" in label:
             self._missing_programs = ([], [])
+            self._outdated_modules = {}
             self._show_missing_programs()
 
         if callable(on_finished):
@@ -647,9 +707,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 if completed_step and self._repo is not None:
                     # Non-warm steps (sdk/dlls/mesa/vkd3d/prefix/shaders) are cheap to stamp off-thread.
                     repo = self._repo
+                    doc = self._doc
                     threading.Thread(
                         target=record_completed_step_stamp,
                         args=(repo, completed_step),
+                        kwargs={"doc": doc},
                         daemon=True,
                     ).start()
                 next_step = self._queued_steps.pop(0)
@@ -660,7 +722,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
         else:
             self._queued_steps.clear()
-            self.toast(f"{label} exited with code {code} — see log.")
+            hint = (
+                f"{label} exited with code 53 (missing Windows DLL / outdated Proton) — see log."
+                if code == 53
+                else f"{label} exited with code {code} — see log."
+            )
+            self.toast(hint, button_label="Create Report", action_name="win.diagnostic-report")
         self.refresh_all()
         self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE
@@ -673,13 +740,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         label = "VIctory Play"
         opts = self._gamescope.options
         if opts.enabled:
-            if self._gamescope_installed is False:
+            if self._gamescope_installed is False and not self._cfg.nix_shell_file:
                 self.toast("Gamescope is not installed. Install it, or turn it off on the Gamescope page.")
                 return
             wrapper = self._gamescope_argv()
             label = "VIctory Play (gamescope)"
         cmd = run_script_command(self._repo, "play", run_stale=run_stale, wrapper=wrapper)
-        self._start_streaming_task(label, cmd)
+        self._start_streaming_task(label, wrap_nix_shell(cmd, self._cfg.nix_shell_file))
 
     def _gamescope_argv(self) -> list[str]:
         output = ""
@@ -705,8 +772,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _on_gamescope_changed(self, opts: GamescopeOptions) -> None:
+        prev_hdr = bool(self._cfg.gamescope.get("enabled") and self._cfg.gamescope.get("hdr"))
+        curr_hdr = bool(opts.enabled and opts.hdr)
         self._cfg.gamescope = opts.to_mapping()
         self._cfg.save()
+        if prev_hdr != curr_hdr and self._repo is not None:
+            self.refresh_all()
 
     def stop_active(self) -> None:
         """Stop active game/warm via `systemctl --user stop um-*.scope` + child terminate fallback."""
@@ -741,7 +812,33 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if step_id == "game":
             self.prompt_choose_game_dir()
             return
+        if step_id == "disable_hdr":
+            self._disable_all_hdr()
+            return
         self._run_prepare_step(step_id)
+
+    def _disable_all_hdr(self) -> None:
+        changed = False
+        if self._doc is not None:
+            hdr_val, _ = self._doc.effective_value("VICTORY_HDR")
+            if hdr_val == "1":
+                try:
+                    self._doc.save_changes({"VICTORY_HDR": None})
+                    self._settings.load_document(self._doc)
+                    changed = True
+                except OSError as exc:
+                    self.toast(f"Could not write run.conf: {exc}")
+                    return
+        opts = self._gamescope.options
+        if opts.hdr:
+            updated = GamescopeOptions.from_mapping({**opts.to_mapping(), "hdr": False})
+            self._gamescope.load_options(updated)
+            self._cfg.gamescope = updated.to_mapping()
+            self._cfg.save()
+            changed = True
+        if changed:
+            self.toast("Disabled HDR (broken) in settings.")
+        self.refresh_all()
 
     def _run_all_missing_steps(self) -> None:
         if self._readiness is None:
@@ -758,7 +855,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._repo is None:
             self.toast("Select your VIctory-xmem repository first.")
             return
-        use_db = self._cfg.use_distrobox_for_build
+        use_db = self._cfg.use_distrobox_for_build and not self._cfg.nix_shell_file
         db_name = self._cfg.distrobox_name
 
         if step_id == "setup":
@@ -819,10 +916,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._repo is None:
             return
         repo = self._repo
+        doc = self._doc
         running = self._is_anything_running()
 
         def _worker() -> None:
-            res = prune_old_pipeline_caches(repo, game_running=running)
+            protected = protected_pipeline_folders_for_checkout(repo)
+            preferred = preferred_pipeline_folder_for_doc(repo, doc)
+            res = prune_old_pipeline_caches(
+                repo,
+                game_running=running,
+                protected_folders=protected,
+                preferred_active_folder=preferred,
+            )
             GLib.idle_add(self._after_prune_done, res)
 
         threading.Thread(target=_worker, name="prune-caches", daemon=True).start()
@@ -915,11 +1020,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._rebuild_hardware_plan()
         self.toast("Kept your current run.conf settings untouched.")
 
-    # --- Periodic, Post-Session & Startup Repository Update Checker ---
-
-    def _on_periodic_update_tick(self) -> bool:
-        self.trigger_update_check(silent_if_ok=True)
-        return GLib.SOURCE_CONTINUE
+    # --- Startup, Post-Session & On-Demand Repository Update Checker ---
 
     def trigger_update_check(self, *, silent_if_ok: bool = False) -> None:
         if self._repo is None:
@@ -1088,7 +1189,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 has_remote = bool(target.remote and host.remote_tracking_ref_exists(repo, target.remote, target.branch))
                 ref = f"refs/remotes/{target.remote}/{target.branch}" if has_remote else f"refs/heads/{target.branch}"
                 predicted = host.preview_checkout_impact(repo, ref)
-                snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+                snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted, doc=self._doc)
                 GLib.idle_add(_start_checkout, has_local, has_remote)
 
             def _start_checkout(has_local: bool, has_remote: bool) -> bool:
@@ -1207,7 +1308,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if history.current_branch:
             self._cfg.revert_origin_branches[str(repo)] = history.current_branch
             self._cfg.save()
-        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted, doc=self._doc)
         target_short = history.parent.short_sha
 
         def _after_revert(code: int) -> None:
@@ -1277,7 +1378,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         except ValueError as exc:
             self.toast(str(exc))
             return
-        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted, doc=self._doc)
 
         def _after_return(code: int) -> None:
             if code == 0:
@@ -1320,7 +1421,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast(reason)
             return GLib.SOURCE_REMOVE
 
-        snapshot_stamps_before_checkout(repo, self._readiness)
+        snapshot_stamps_before_checkout(repo, self._readiness, doc=self._doc)
 
         def _run_pull() -> None:
             def _after_pull(code: int) -> None:
@@ -1368,23 +1469,28 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def _install_target(self) -> tuple[str, str]:
         """("host"|"distrobox"|"", description) for where missing programs get installed."""
+        if self._cfg.nix_shell_file:
+            return "nix", "Add these dependencies to your Nix shell expression and retry"
         if self._cfg.use_distrobox_for_build and self._cfg.distrobox_name:
-            return "distrobox", f"inside the “{self._cfg.distrobox_name}” distrobox container"
+            return "distrobox", f"Installs inside the “{self._cfg.distrobox_name}” distrobox container"
         if self._host_immutable:
-            return "", "into a distrobox container (create one under Build Environment first)"
-        return "host", "on this PC with your package manager"
+            return "", "Installs into a distrobox container (create one under Build Environment first)"
+        return "host", "Installs on this PC with your package manager"
 
     def _show_missing_programs(self) -> None:
         programs, modules = self._missing_programs
         names = [*programs, *modules]
         _kind, where = self._install_target()
-        self._prepare.show_missing_programs(names, where)
+        self._prepare.show_missing_programs(names, where, self._outdated_modules)
 
     def _install_missing_programs(self) -> None:
         programs, modules = self._missing_programs
         if not programs and not modules:
             return
         kind, _where = self._install_target()
+        if kind == "nix":
+            self.toast("Add the missing dependencies to your Nix shell file, then rerun Setup.")
+            return
         script = install_script(programs, modules)
         if kind == "distrobox":
             cmd = distrobox_install_command(self._cfg.distrobox_name, script)
@@ -1397,6 +1503,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         def _after(code: int) -> None:
             if code == 0:
                 self._missing_programs = ([], [])
+                self._outdated_modules = {}
                 self._show_missing_programs()
                 self.toast("Installed. Run Setup again to continue.")
             else:

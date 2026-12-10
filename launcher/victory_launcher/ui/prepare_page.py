@@ -44,12 +44,14 @@ class PreparePage(Gtk.Box):
         on_build_env_changed: Callable[[bool, str], None],
         on_install_missing: Callable[[], None],
         on_create_distrobox: Callable[[], None],
+        on_nix_shell_changed: Callable[[str], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_run_step = on_run_step
         self._on_run_missing = on_run_missing
         self._on_stop_task = on_stop_task
         self._on_build_env_changed = on_build_env_changed
+        self._on_nix_shell_changed = on_nix_shell_changed
         self._updating_env = False
         self._distroboxes: list[str] = []
         self._task_running = False
@@ -86,9 +88,9 @@ class PreparePage(Gtk.Box):
 
         # --- Missing host programs (filled from setup.sh's "install first:" lines) ---
         self._missing_group = Adw.PreferencesGroup(
-            title="Missing Programs",
+            title="Setup Dependencies",
             description=esc(
-                "Setup stopped because these are not installed. The launcher can install them for you; "
+                "Setup requires these programs or library versions. The launcher can install or update them; "
                 "your password is asked for by the system, not by the launcher."
             ),
         )
@@ -110,8 +112,8 @@ class PreparePage(Gtk.Box):
         env_group = Adw.PreferencesGroup(
             title="Build Environment",
             description=esc(
-                "Applies to ./setup.sh and ./build.sh only. Playing, translating shaders, and warming pipelines always "
-                "run directly on your host."
+                "Distrobox applies to setup and builds only. An explicit Nix shell instead applies to setup, builds, "
+                "shader translation, pipeline warming and play."
             ),
         )
         self._use_db_row = make_switch_row(
@@ -138,6 +140,11 @@ class PreparePage(Gtk.Box):
         self._create_db_row.add_suffix(create_btn)
         self._step_buttons.append(create_btn)
         env_group.add(self._create_db_row)
+        self._nix_row = Adw.EntryRow(title="Nix shell file (optional)")
+        self._nix_row.set_show_apply_button(True)
+        self._nix_row.set_tooltip_text("Path to your trusted shell.nix, relative to the checkout or absolute. Blank disables Nix.")
+        self._nix_row.connect("apply", lambda row: self._on_nix_shell_changed(row.get_text()))
+        env_group.add(self._nix_row)
         page.add(env_group)
 
         # --- Individual Prepare Steps ---
@@ -218,6 +225,9 @@ class PreparePage(Gtk.Box):
         console_group.add(scroller)
         page.add(console_group)
 
+    def set_nix_shell(self, value: str) -> None:
+        self._nix_row.set_text(value)
+
     def set_distroboxes(self, containers: list[str], *, selected: str, use_distrobox: bool) -> None:
         self._updating_env = True
         try:
@@ -239,13 +249,25 @@ class PreparePage(Gtk.Box):
         finally:
             self._updating_env = False
 
-    def show_missing_programs(self, names: list[str], target: str) -> None:
-        """Show what setup.sh asked for and where Install will put it (`target`), or hide when empty."""
+    def show_missing_programs(self, names: list[str], target: str, outdated: dict[str, str] | None = None) -> None:
+        """Show missing or outdated dependencies and where Install will put them."""
         if not names:
             self._missing_group.set_visible(False)
             return
-        self._missing_row.set_title(f"{len(names)} Missing")
-        self._missing_row.set_subtitle(f"{' '.join(names)}\nInstalls {target}.")
+        outdated = outdated or {}
+        old = [name for name in names if name in outdated]
+        missing = [name for name in names if name not in outdated]
+        parts = []
+        if missing:
+            parts.append("Missing or unavailable: " + " ".join(missing))
+        if old:
+            parts.extend(f"{name}: {outdated[name]}" for name in old)
+            parts.append("If no newer package is available, use a newer supported build environment.")
+        parts.append(target + ".")
+        self._missing_row.set_title(f"{len(missing)} Missing / {len(old)} Outdated" if old else f"{len(missing)} Missing")
+        self._missing_row.set_subtitle(esc("\n".join(parts)))
+        self._install_missing_btn.set_label("Install / Update" if old else "Install")
+        self._install_missing_btn.set_visible(not target.startswith("Add these dependencies"))
         self._missing_group.set_visible(True)
 
     def _emit_env_changed(self, *_args: object) -> None:
