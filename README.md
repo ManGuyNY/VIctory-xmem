@@ -173,7 +173,7 @@ flatpak install --user xmemlauncher-x86_64.flatpak
 Installed that way, the launcher looks for your checkout in a few usual places, such as `~/VIctory-xmem` and
 `~/Git/VIctory-xmem`. If it finds none, Download VIctory xmem… on Play & Status clones one; if it picks the wrong
 one, set it with Change…. From a terminal
-it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher`. The release has an x86_64 bundle only.
+it starts with `flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher` (add `--play` to boot straight into the game without opening the launcher window). The release has an x86_64 bundle only.
 
 ### Without the launcher
 
