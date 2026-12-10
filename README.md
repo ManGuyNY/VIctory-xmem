@@ -734,6 +734,7 @@ taken from there. Those carry work from [Vertex](https://github.com/proneonn/Ver
 [victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by zocram4cc and AscilCH.
 
 Parts of the benchmark route follow [ViceHook](https://github.com/0x000NULL/vicehook) (MIT).
+The optional varied weather cycle (`VICTORY_WEATHER=varied`) is adapted from [Darner](https://github.com/tyr0nsur/Darner) (GPL-3.0, building on CNF-Larp and [ZiZc3's VI-Patch](https://github.com/ZiZc3/VI-Patch)).
 [THIRD-PARTY.md](THIRD-PARTY.md) has its notice and the other attributions.
 
 ## Licence
